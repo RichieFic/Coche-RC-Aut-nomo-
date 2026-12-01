@@ -71,9 +71,17 @@ def piso_de(c):
         return None
 
 
+RECONECTAR_CADA_S = 2.0          # entre intentos de reconexion
+SIN_DATOS_RECONECTAR_S = 5.0     # sin datos del carro este tiempo: reconectar solo
+
+
 class Dashboard:
-    def __init__(self, puerto, nombre_conexion, cerrar_en_ms=None):
+    def __init__(self, puerto, nombre_conexion, cerrar_en_ms=None, abrir=None):
         self.puerto = puerto
+        self.abrir = abrir                     # funcion que abre la conexion de nuevo (reconectar)
+        self.conectado = True
+        self.pedir_reconexion = False
+        self.t_reconexion = time.monotonic()
         self.lock = threading.Lock()           # escrituras al puerto
         self.datos_lock = threading.Lock()     # rastro y serie (los llena el hilo lector)
         self.vivo = True
@@ -195,6 +203,7 @@ class Dashboard:
         self.btn_borde = ttk.Button(barra, text="Borde: ON", command=self.alternar_borde)
         self.btn_borde.pack(side="left", padx=(0, 12))
         ttk.Button(barra, text="Probar encoders", command=self.probar_encoders).pack(side="left")
+        ttk.Button(barra, text="⟳ Reconectar", command=self.reconectar).pack(side="left", padx=(12, 0))
         ttk.Label(barra, text="Esc = parar   ·   Q = parar   ·   H = asistencia",
                   style="Fondo.TLabel").pack(side="right")
 
@@ -365,7 +374,46 @@ class Dashboard:
         self.lbl_registro.pack(side="right", padx=10)
 
     # ================================================================ envio
+    def reconectar(self):
+        """Boton: cerrar la conexion y abrirla de nuevo (lo hace el hilo lector)."""
+        if self.abrir is None:
+            self.mensajes.append("CONEXION: no se puede reconectar desde aqui")
+            return
+        self.mensajes.append("CONEXION: reconectando...")
+        self.pedir_reconexion = True
+
+    def reabrir(self):
+        """Cierra el puerto y lo vuelve a abrir hasta lograrlo (desde el hilo lector)."""
+        self.conectado = False
+        with self.lock:
+            try:
+                self.puerto.cerrar()
+            except Exception:
+                pass
+        intento = 0
+        while self.vivo and not self.pedir_reconexion:
+            intento += 1
+            try:
+                nuevo = self.abrir()
+            except Exception as e:
+                if intento == 1 or intento % 5 == 0:
+                    self.mensajes.append(f"CONEXION: intento {intento} sin exito ({e}); sigo intentando")
+                time.sleep(RECONECTAR_CADA_S)
+                continue
+            if not self.vivo:
+                nuevo.cerrar()
+                return
+            with self.lock:
+                self.puerto = nuevo
+            self.conectado = True
+            self.t_reconexion = time.monotonic()
+            self.mensajes.append("CONEXION: reconectado")
+            self.enviar_configuracion()
+            return
+
     def escribir(self, linea):
+        if not self.conectado:
+            return                             # reconectando: no llenar de errores
         try:
             with self.lock:
                 self.puerto.escribir((linea + "\n").encode())
@@ -375,6 +423,8 @@ class Dashboard:
     def enviar_letra(self, letra):
         """Las letras sueltas necesitan un hueco antes y despues."""
         def tarea():
+            if not self.conectado:
+                return
             try:
                 with self.lock:
                     time.sleep(0.02)
@@ -850,12 +900,31 @@ class Dashboard:
     def lector(self):
         resto = b""
         while self.vivo:
+            if self.pedir_reconexion and self.abrir is not None:
+                self.pedir_reconexion = False
+                self.reabrir()
+                resto = b""
+                continue
             try:
                 datos = self.puerto.leer()
             except Exception as e:
-                self.mensajes.append(f"ERROR: {e}")
-                return
+                if self.abrir is None:
+                    self.mensajes.append(f"ERROR: {e}")
+                    return
+                self.mensajes.append(f"CONEXION: se perdio ({e}); reconectando...")
+                self.reabrir()
+                resto = b""
+                continue
             if not datos:
+                ahora = time.monotonic()
+                # Enlace "mudo" (WiFi que se cayo sin cerrar el socket): reconectar
+                if (self.abrir is not None and self.ultimo_dato and
+                        ahora - self.ultimo_dato > SIN_DATOS_RECONECTAR_S and
+                        ahora - self.t_reconexion > SIN_DATOS_RECONECTAR_S):
+                    self.mensajes.append(f"CONEXION: {SIN_DATOS_RECONECTAR_S:.0f} s sin datos; reconectando...")
+                    self.reabrir()
+                    resto = b""
+                    continue
                 time.sleep(0.02)
                 continue
             resto += datos
@@ -1225,7 +1294,10 @@ class Dashboard:
         self.lbl_reloj.config(text=time.strftime("%H:%M:%S"))
 
         edad = time.monotonic() - self.ultimo_dato if self.ultimo_dato else None
-        if edad is None:
+        if not self.conectado:
+            self.lbl_conexion.config(text="● RECONECTANDO...", fg=T.AMARILLO)
+            enlace = "aviso"
+        elif edad is None:
             self.lbl_conexion.config(text="● ESPERANDO DATOS", fg=T.TEXTO_TENUE)
             enlace = "off"
         elif edad > 2.0:
@@ -1323,13 +1395,18 @@ def main():
     args = ap.parse_args()
 
     puerto_nombre = (args.puerto or cc.elegir_puerto()).upper()
+
+    def abrir():
+        if puerto_nombre == "WIFI":
+            return cc.PuertoWifi(args.ip, cc.WIFI_PUERTO)
+        return cc.PuertoSerie(puerto_nombre, args.baud)
+
     try:
         if puerto_nombre == "WIFI":
             print(f"Conectando por WiFi a {args.ip}:{cc.WIFI_PUERTO}...")
-            puerto = cc.PuertoWifi(args.ip, cc.WIFI_PUERTO)
         else:
             print(f"Conectando a {puerto_nombre}... (por Bluetooth tarda unos segundos)")
-            puerto = cc.PuertoSerie(puerto_nombre, args.baud)
+        puerto = abrir()
     except OSError as e:
         print(f"ERROR: no se pudo conectar ({e}).")
         if puerto_nombre == "WIFI":
@@ -1337,9 +1414,13 @@ def main():
         return 1
     print("Conectado. Abriendo el dashboard...")
     try:
-        Dashboard(puerto, puerto_nombre).ejecutar()
+        d = Dashboard(puerto, puerto_nombre, abrir=abrir)
+        d.ejecutar()
     finally:
-        puerto.cerrar()
+        try:
+            d.puerto.cerrar()                  # el que este abierto al final (pudo reconectar)
+        except (NameError, Exception):
+            puerto.cerrar()
     print("Dashboard cerrado; el carro se detiene.")
     return 0
 
