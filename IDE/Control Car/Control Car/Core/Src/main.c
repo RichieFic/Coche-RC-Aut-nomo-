@@ -52,6 +52,38 @@ volatile uint32_t us_t_baja = 0U;
 volatile uint8_t us_flancos = 0U;             /* 0 espera subida, 1 espera bajada, 2 listo */
 uint8_t us_midiendo = 0U;
 uint32_t us_inicio_ms = 0U;
+/* Sensores de PISO: dos HC-SR04 a los lados apuntando al suelo, para ver el borde
+ * de la banqueta. Se disparan despues del frontal, uno tras otro (el piso esta
+ * cerca: el eco tarda ~1 ms). ECHO con divisor de voltaje, como el frontal. */
+#define PISO_TRIG1_PORT               GPIOC
+#define PISO_TRIG1_PIN                GPIO_PIN_0    /* sensor nuevo 1: TRIG PC0, ECHO PA6 */
+#define PISO_ECHO1_PORT               GPIOA
+#define PISO_ECHO1_PIN                GPIO_PIN_6
+#define PISO_TRIG2_PORT               GPIOC
+#define PISO_TRIG2_PIN                GPIO_PIN_2    /* sensor nuevo 2: TRIG PC2, ECHO PA7 */
+#define PISO_ECHO2_PORT               GPIOA
+#define PISO_ECHO2_PIN                GPIO_PIN_7
+#define PISO_1_ES_IZQUIERDO           1U      /* 1: el sensor 1 va a la IZQUIERDA del frente nuevo; 0: a la derecha */
+#define PISO_ESPERA_MAX_MS            8U      /* sin eco en 8 ms (~1.3 m) = -1 (no hay piso cerca) */
+#define PISO_BORDE_CM                 5.0f    /* piso mas lejos que lo normal + esto = borde */
+#define PISO_BASE_MUESTRAS            10U     /* lecturas para aprender la altura normal del piso */
+#define PISO_CONFIRMA                 2U      /* lecturas seguidas para dar por visto el borde */
+#define PISO_GIRO_PCT                 20.0f   /* ruta: diferencia entre ruedas para alejarse del borde */
+#define PISO_AVANCE_MAX               50      /* ruta: velocidad maxima mientras ve un borde */
+volatile uint32_t piso_t_sube[2] = {0U, 0U};  /* por sensor fisico (0 = nuevo 1, 1 = nuevo 2) */
+volatile uint32_t piso_t_baja[2] = {0U, 0U};
+volatile uint8_t piso_flancos[2] = {0U, 0U};
+int8_t piso_midiendo = -1;                     /* sensor fisico midiendo (-1 = ninguno) */
+uint32_t piso_inicio_ms = 0U;
+uint8_t piso_siguiente = 0U;                   /* 0 = ninguno pendiente, 1/2 = sensor a disparar */
+/* Por lado LOGICO: 0 = izquierdo, 1 = derecho */
+float piso_cm[2] = {-1.0f, -1.0f};             /* ultima lectura (-1 = sin eco) */
+float piso_base_cm[2] = {0.0f, 0.0f};          /* altura normal del piso (aprendida) */
+float piso_base_suma[2] = {0.0f, 0.0f};
+uint8_t piso_base_n[2] = {0U, 0U};             /* >= PISO_BASE_MUESTRAS: base lista */
+uint8_t piso_cuenta[2] = {0U, 0U};
+uint8_t piso_borde[2] = {0U, 0U};              /* 1 = ve el borde de ese lado */
+uint8_t piso_activo = 1U;                      /* #B1 / #B0: alejarse del borde en la ruta */
 /* 1 = la telemetria se encola y sale por interrupcion (no detiene el lazo);
  * 0 = HAL_UART_Transmit bloqueante original. */
 #define TX_NO_BLOQUEANTE              1U
@@ -169,6 +201,8 @@ volatile uint8_t tele_rx_asistencia_nuevo = 0U;
 volatile uint8_t tele_rx_asistencia = 0U;
 volatile uint8_t ruta_rx_evadir_nuevo = 0U;   /* #E1 / #E0 */
 volatile uint8_t ruta_rx_evadir = 1U;
+volatile uint8_t piso_rx_nuevo = 0U;          /* #B1 / #B0 */
+volatile uint8_t piso_rx_activo = 1U;
 /* ---- Odometria: posicion (x, y) con encoders + angulo del giroscopio ----
  * Marco: origen y direccion 0 = donde estaba el carro al arrancar o al
  * mandar #O. x = hacia adelante, y = hacia la izquierda, theta en grados con
@@ -296,6 +330,8 @@ int8_t ruta_evasion_lado = 0;           /* +1 izquierda, -1 derecha (ultimo rode
 uint8_t ruta_desvio_fin = 0U;           /* indice despues de los puntos del rodeo (0 = ninguno) */
 uint8_t ruta_rodeo_avisado = 0U;
 uint8_t ruta_evadir = 1U;               /* 1 = rodear obstaculos, 0 = solo pausar (20 cm) */
+uint8_t ruta_pausa_borde = 0U;          /* borde de los dos lados: parado */
+uint8_t ruta_borde_avisado[2] = {0U, 0U};
 uint32_t ruta_asentar_hasta = 0U;     /* fin de la pausa despues de pivotar */
 uint32_t ruta_tramo_ms = 0U;           /* inicio del tramo (para el arranque suave) */
 float ruta_integral = 0.0f;
@@ -968,8 +1004,135 @@ static uint8_t Ultrasonic_Listo(float *cm)
     }
     return 0U;
 }
+/* Sensores de piso: TRIG como salida y ECHO por interrupcion (EXTI6 y EXTI7). */
+static void Piso_ConfigurarPines(void)
+{
+    GPIO_InitTypeDef gpio = {0};
+    HAL_GPIO_WritePin(PISO_TRIG1_PORT, PISO_TRIG1_PIN, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(PISO_TRIG2_PORT, PISO_TRIG2_PIN, GPIO_PIN_RESET);
+    gpio.Pin = PISO_TRIG1_PIN;
+    gpio.Mode = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(PISO_TRIG1_PORT, &gpio);
+    gpio.Pin = PISO_TRIG2_PIN;
+    HAL_GPIO_Init(PISO_TRIG2_PORT, &gpio);
+    gpio.Pin = PISO_ECHO1_PIN;
+    gpio.Mode = GPIO_MODE_IT_RISING_FALLING;
+    gpio.Pull = GPIO_PULLDOWN;          /* sin sensor conectado la linea queda en 0 */
+    HAL_GPIO_Init(PISO_ECHO1_PORT, &gpio);
+    gpio.Pin = PISO_ECHO2_PIN;
+    HAL_GPIO_Init(PISO_ECHO2_PORT, &gpio);
+    HAL_NVIC_SetPriority(EXTI9_5_IRQn, 0, 0);
+    HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
+}
+/* Dispara el sensor fisico s (0 = nuevo 1, 1 = nuevo 2). */
+static void Piso_Disparar(uint8_t s)
+{
+    GPIO_TypeDef *port = (s == 0U) ? PISO_TRIG1_PORT : PISO_TRIG2_PORT;
+    uint16_t pin = (s == 0U) ? PISO_TRIG1_PIN : PISO_TRIG2_PIN;
+    piso_flancos[s] = 0U;
+    HAL_GPIO_WritePin(port, pin, GPIO_PIN_RESET);
+    DWT_Delay_us(3U);
+    HAL_GPIO_WritePin(port, pin, GPIO_PIN_SET);
+    DWT_Delay_us(10U);
+    HAL_GPIO_WritePin(port, pin, GPIO_PIN_RESET);
+    piso_midiendo = (int8_t)s;
+    piso_inicio_ms = HAL_GetTick();
+}
+/* Lectura nueva del lado l: aprender el piso normal y decidir si hay borde. */
+static void Piso_Procesar(uint8_t l, float cm)
+{
+    uint8_t borde_ahora;
+    piso_cm[l] = cm;
+    if (piso_base_n[l] < PISO_BASE_MUESTRAS)
+    {
+        if (cm >= 2.0f)
+        {
+            piso_base_suma[l] += cm;
+            piso_base_n[l]++;
+            if (piso_base_n[l] >= PISO_BASE_MUESTRAS)
+            {
+                piso_base_cm[l] = piso_base_suma[l] / (float)piso_base_n[l];
+            }
+        }
+        piso_cuenta[l] = 0U;
+        piso_borde[l] = 0U;
+        return;
+    }
+    borde_ahora = ((cm < 0.0f) || (cm > (piso_base_cm[l] + PISO_BORDE_CM))) ? 1U : 0U;
+    if ((borde_ahora == 0U) && (fabsf(cm - piso_base_cm[l]) < 3.0f))
+    {
+        piso_base_cm[l] = (0.98f * piso_base_cm[l]) + (0.02f * cm);   /* seguir cambios lentos */
+    }
+    if (borde_ahora != 0U)
+    {
+        if (piso_cuenta[l] < 10U) piso_cuenta[l]++;
+    }
+    else
+    {
+        piso_cuenta[l] = 0U;
+    }
+    piso_borde[l] = (piso_cuenta[l] >= PISO_CONFIRMA) ? 1U : 0U;
+}
+/* Volver a aprender la altura del piso (al iniciar una ruta, sobre la banqueta). */
+static void Piso_Reaprender(void)
+{
+    uint8_t l;
+    for (l = 0U; l < 2U; l++)
+    {
+        piso_base_n[l] = 0U;
+        piso_base_suma[l] = 0.0f;
+        piso_cuenta[l] = 0U;
+        piso_borde[l] = 0U;
+    }
+}
+/* Termina la medicion de piso en curso (eco o tiempo agotado). Regresa 1 si termino. */
+static uint8_t Piso_Listo(void)
+{
+    uint8_t s;
+    uint8_t lado;
+    float cm;
+    if (piso_midiendo < 0) return 0U;
+    s = (uint8_t)piso_midiendo;
+    if (piso_flancos[s] == 2U)
+    {
+        uint32_t ticks = piso_t_baja[s] - piso_t_sube[s];
+        float us = ((float)ticks * 1000000.0f) / (float)SystemCoreClock;
+        cm = us * 0.01715f;
+    }
+    else if ((HAL_GetTick() - piso_inicio_ms) >= PISO_ESPERA_MAX_MS)
+    {
+        cm = -1.0f;
+    }
+    else
+    {
+        return 0U;
+    }
+    piso_midiendo = -1;
+    lado = (s == 0U) ? ((PISO_1_ES_IZQUIERDO != 0U) ? 0U : 1U)
+                     : ((PISO_1_ES_IZQUIERDO != 0U) ? 1U : 0U);
+    Piso_Procesar(lado, cm);
+    return 1U;
+}
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
+    if ((GPIO_Pin == PISO_ECHO1_PIN) || (GPIO_Pin == PISO_ECHO2_PIN))
+    {
+        uint32_t t = DWT->CYCCNT;
+        uint8_t s = (GPIO_Pin == PISO_ECHO1_PIN) ? 0U : 1U;
+        GPIO_TypeDef *port = (s == 0U) ? PISO_ECHO1_PORT : PISO_ECHO2_PORT;
+        if (HAL_GPIO_ReadPin(port, GPIO_Pin) == GPIO_PIN_SET)
+        {
+            if (piso_flancos[s] == 0U) { piso_t_sube[s] = t; piso_flancos[s] = 1U; }
+        }
+        else if (piso_flancos[s] == 1U)
+        {
+            piso_t_baja[s] = t;
+            piso_flancos[s] = 2U;
+        }
+        return;
+    }
     if (GPIO_Pin == US_ECHO_Pin)
     {
         uint32_t t = DWT->CYCCNT;
@@ -1553,13 +1716,16 @@ static void OdometriaPaso(void)
 
     if ((ahora - odo_telemetria_ms) >= ODO_TELEMETRIA_MS)
     {
-        char linea[220];
+        char linea[280];
         float mv3[3];
         MPU9250_VectorMpu(&imuData, mv3);
         odo_telemetria_ms = ahora;
+        /* bi/bd: piso izquierdo/derecho (cm x10, -10 = sin eco); pb: altura normal
+         * aprendida (0 = aun no); bb: borde visto (1 = izquierda, 2 = derecha). */
         snprintf(linea, sizeof(linea),
                  "P: x=%ld y=%ld th=%ld v=%ld rd=%ld ri=%ld pd=%ld pi=%ld us=%ld md=%s wp=%u/%u"
-                 " mg=%ld mv=%u mx=%ld my=%ld mz=%ld gy=%u ef=%lu\r\n",
+                 " mg=%ld mv=%u mx=%ld my=%ld mz=%ld gy=%u ef=%lu"
+                 " bi=%ld bd=%ld pb=%ld,%ld bb=%u\r\n",
                  (long)(odo_x_m * 1000.0f), (long)(odo_y_m * 1000.0f),
                  (long)(odo_theta_deg * 10.0f), (long)(odo_v_ms * 1000.0f),
                  (long)(rpm_motor_derecho * 10.0f), (long)(rpm_motor_izquierdo * 10.0f),
@@ -1569,7 +1735,11 @@ static void OdometriaPaso(void)
                  (long)(imu_mag_norte_deg * 10.0f), (unsigned int)imu_mag_norte_ok,
                  (long)(mv3[0] * 10.0f), (long)(mv3[1] * 10.0f), (long)(mv3[2] * 10.0f),
                  (unsigned int)(((gyro_ok != 0U) && (giro_fuente == GIRO_FUENTE_GYRO)) ? 1U : 0U),
-                 (unsigned long)odo_huecos);
+                 (unsigned long)odo_huecos,
+                 (long)(piso_cm[0] * 10.0f), (long)(piso_cm[1] * 10.0f),
+                 (long)((piso_base_n[0] >= PISO_BASE_MUESTRAS) ? (piso_base_cm[0] * 10.0f) : 0.0f),
+                 (long)((piso_base_n[1] >= PISO_BASE_MUESTRAS) ? (piso_base_cm[1] * 10.0f) : 0.0f),
+                 (unsigned int)((piso_borde[0] != 0U ? 1U : 0U) | (piso_borde[1] != 0U ? 2U : 0U)));
         EnviarMensajeDebug(linea);
     }
 }
@@ -1879,6 +2049,39 @@ static void RutaPaso(void)
         err_izq = EnvolverDeg((atan2f(obj_dy, obj_dx) * 57.2957795f) - odo_theta_deg);
     }
 
+    /* Borde de la banqueta (sensores de piso): avisar al verlo; si se ve de los
+     * dos lados, parar hasta que se quite (al avanzar se aleja del borde mas abajo). */
+    if (piso_activo != 0U)
+    {
+        uint8_t l;
+        for (l = 0U; l < 2U; l++)
+        {
+            if ((piso_borde[l] != 0U) && (ruta_borde_avisado[l] == 0U))
+            {
+                EnviarMensajeDebug((l == 0U) ? "RUTA: borde a la izquierda, me alejo\r\n"
+                                             : "RUTA: borde a la derecha, me alejo\r\n");
+            }
+            ruta_borde_avisado[l] = piso_borde[l];
+        }
+        if ((piso_borde[0] != 0U) && (piso_borde[1] != 0U))
+        {
+            if (ruta_pausa_borde == 0U)
+            {
+                StopMotors();
+                ruta_pausa_borde = 1U;
+                EnviarMensajeDebug("RUTA: borde de los dos lados, en pausa\r\n");
+            }
+            ruta_chk_ms = ahora;       /* la pausa no cuenta como "atorado" */
+            return;
+        }
+    }
+    if (ruta_pausa_borde != 0U)
+    {
+        ruta_pausa_borde = 0U;
+        ruta_tramo_ms = ahora;
+        EnviarMensajeDebug("RUTA: piso libre, continuo\r\n");
+    }
+
     /* Obstaculo enfrente al avanzar: frenar; si se quita, seguir; si sigue ahi
      * RUTA_EVADIR_ESPERA_MS, rodearlo (RutaIniciarRodeo). */
     if (ruta_girando == 0U)
@@ -2018,6 +2221,13 @@ static void RutaPaso(void)
         }
         if (c > RUTA_CORR_MAX_LINEA) c = RUTA_CORR_MAX_LINEA;
         if (c < -RUTA_CORR_MAX_LINEA) c = -RUTA_CORR_MAX_LINEA;
+        /* Borde de un lado: girar hacia el otro y bajar la velocidad mientras se vea
+         * (c > 0 = a la derecha). La odometria sigue contando el desvio. */
+        if ((piso_activo != 0U) && ((piso_borde[0] != 0U) != (piso_borde[1] != 0U)))
+        {
+            c += (piso_borde[0] != 0U) ? PISO_GIRO_PCT : -PISO_GIRO_PCT;
+            if (avance > PISO_AVANCE_MAX) avance = PISO_AVANCE_MAX;
+        }
         izq = avance + (int32_t)c;
         der = avance - (int32_t)c;
         /* Si una rueda pasa de 100 %, bajar las dos para conservar la diferencia. */
@@ -2232,6 +2442,11 @@ static void ProcesarLineaAngulo(const volatile char *s, uint8_t len)
         ruta_rx_evadir = (s[1] == '1') ? 1U : 0U;
         ruta_rx_evadir_nuevo = 1U;
     }
+    else if ((s[0] == 'B') && (len == 2U) && ((s[1] == '0') || (s[1] == '1')))
+    {
+        piso_rx_activo = (s[1] == '1') ? 1U : 0U;
+        piso_rx_nuevo = 1U;
+    }
 }
 /* Interpreta "M<izq>,<der>" (sin el '#'). Se llama desde la interrupcion. */
 static void ProcesarLineaJoystick(uint8_t idx, uint32_t ahora)
@@ -2421,6 +2636,7 @@ int main(void)
     DWT_Delay_Init();
 #if (US_NO_BLOQUEANTE != 0U)
     Ultrasonic_ConfigurarEXTI();
+    Piso_ConfigurarPines();
 #endif
     ReportarCausaReset();
     /* Registro de giros en flash: mostrar lo guardado y marcar este arranque. */
@@ -3243,13 +3459,23 @@ int main(void)
         float distancia_cm = -1.0f;
         uint8_t us_hay_medida = 0U;
 #if (US_NO_BLOQUEANTE != 0U)
-        if ((us_midiendo == 0U) &&
+        if ((us_midiendo == 0U) && (piso_midiendo < 0) &&
             ((HAL_GetTick() - last_ultrasonic_time) >= US_SAMPLE_TIME_MS))
         {
             last_ultrasonic_time = HAL_GetTick();
             Ultrasonic_Disparar();
         }
         us_hay_medida = Ultrasonic_Listo(&distancia_cm);
+        /* Despues de cada medicion del frontal, los dos de piso, uno tras otro
+         * (nunca dos sensores escuchando a la vez). */
+        if (us_hay_medida != 0U) piso_siguiente = 1U;
+        (void)Piso_Listo();
+        if ((us_midiendo == 0U) && (piso_midiendo < 0) && (piso_siguiente != 0U) &&
+            ((HAL_GetTick() - piso_inicio_ms) >= 5U))
+        {
+            Piso_Disparar((uint8_t)(piso_siguiente - 1U));
+            piso_siguiente = (piso_siguiente == 1U) ? 2U : 0U;
+        }
 #else
         if ((HAL_GetTick() - last_ultrasonic_time) >= US_SAMPLE_TIME_MS)
         {
@@ -3703,6 +3929,13 @@ int main(void)
                 }
             }
         }
+        if (piso_rx_nuevo != 0U)
+        {
+            piso_rx_nuevo = 0U;
+            piso_activo = piso_rx_activo;
+            EnviarMensajeDebug((piso_activo != 0U) ? "RUTA: alejarse del borde ON\r\n"
+                                                   : "RUTA: alejarse del borde OFF\r\n");
+        }
         if (ruta_rx_evadir_nuevo != 0U)
         {
             ruta_rx_evadir_nuevo = 0U;
@@ -3793,6 +4026,10 @@ int main(void)
                 ruta_evasion_lado = 0;
                 ruta_desvio_fin = 0U;
                 ruta_rodeo_avisado = 0U;
+                ruta_pausa_borde = 0U;
+                ruta_borde_avisado[0] = 0U;
+                ruta_borde_avisado[1] = 0U;
+                Piso_Reaprender();         /* el carro esta en la X, sobre la banqueta */
                 ruta_integral = 0.0f;
                 ruta_quieto = 0U;
                 ruta_ultimo_ms = HAL_GetTick();

@@ -274,4 +274,15 @@ void EXTI1_IRQHandler(void)
 {
   HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_1);
 }
+
+/**
+  * @brief EXTI9_5: ecos de los sensores de piso (PA6 y PA7). Cada llamada revisa
+  *        solo la bandera de su linea.
+  */
+void EXTI9_5_IRQHandler(void);
+void EXTI9_5_IRQHandler(void)
+{
+  HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_6);
+  HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_7);
+}
 /* USER CODE END 1 */

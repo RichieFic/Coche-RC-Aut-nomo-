@@ -58,6 +58,18 @@ PREFIJOS_MENSAJE = ("RUTA", "ODO", "ANG:", "CONTROL", "ASISTENCIA", "EVASION", "
                     "GIRO_FUENTE", "META", "ERROR", "INICIO", "Carro listo")
 
 
+def piso_de(c):
+    """Sensores de piso de la linea P: (bi, bd, pb, bb) o None si el firmware no los manda."""
+    if "bi" not in c or "bd" not in c:
+        return None
+    try:
+        base = [int(v) / 10.0 for v in c.get("pb", "0,0").split(",")[:2]]
+        return {"izq": int(c["bi"]) / 10.0, "der": int(c["bd"]) / 10.0,
+                "base": base if len(base) == 2 else [0.0, 0.0], "borde": int(c.get("bb", "0"))}
+    except ValueError:
+        return None
+
+
 class Dashboard:
     def __init__(self, puerto, nombre_conexion, cerrar_en_ms=None):
         self.puerto = puerto
@@ -88,6 +100,7 @@ class Dashboard:
         self.xbox = None
         self.asistencia = True
         self.evasion = True                     # rodear obstaculos en la ruta (#E1/#E0)
+        self.borde = True                       # alejarse del borde de la banqueta (#B1/#B0)
 
         self.csv_ruta, self.csv = self.abrir_csv()
         # Registro crudo: TODAS las lineas del carro, incluidas las L: (entradas
@@ -178,6 +191,8 @@ class Dashboard:
         self.btn_asist.pack(side="left", padx=12)
         self.btn_evasion = ttk.Button(barra, text="Evasión: ON", command=self.alternar_evasion)
         self.btn_evasion.pack(side="left", padx=(0, 12))
+        self.btn_borde = ttk.Button(barra, text="Borde: ON", command=self.alternar_borde)
+        self.btn_borde.pack(side="left", padx=(0, 12))
         ttk.Button(barra, text="Probar encoders", command=self.probar_encoders).pack(side="left")
         ttk.Label(barra, text="Esc = parar   ·   Q = parar   ·   H = asistencia",
                   style="Fondo.TLabel").pack(side="right")
@@ -281,13 +296,18 @@ class Dashboard:
         datos.pack(fill="x", padx=8, pady=(0, 6))
         self.valores = {}
         campos = [("MODO", "modo"), ("POSICIÓN", "pos"), ("PWM D/I", "pwm"), ("RUTA", "wp"),
-                  ("ASIST", "rumbo"), ("GPS", "gps"), ("GPS POS", "gpspos")]
+                  ("ASIST", "rumbo"), ("GPS", "gps"), ("GPS POS", "gpspos"), ("PISO", "piso")]
         for i, (titulo_c, clave) in enumerate(campos):
-            fila_c, col = (i // 2, (i % 2) * 2) if clave != "gpspos" else (3, 2)
+            fila_c, col = (i // 2, (i % 2) * 2)
+            if clave == "gpspos":
+                fila_c, col = 3, 2
+            elif clave == "piso":
+                fila_c, col = 4, 0
             tk.Label(datos, text=titulo_c, bg=T.PANEL, fg=T.TEXTO_TENUE,
                      font=T.FUENTE_TITULO).grid(row=fila_c, column=col, sticky="w", padx=(0, 6))
             v = tk.Label(datos, text="-", bg=T.PANEL, fg=T.TEXTO, font=T.FUENTE_MONO, anchor="w")
-            v.grid(row=fila_c, column=col + 1, sticky="w", padx=(0, 14))
+            v.grid(row=fila_c, column=col + 1, sticky="w", padx=(0, 14),
+                   columnspan=3 if clave == "piso" else 1)
             self.valores[clave] = v
         self.valores["modo"].config(fg=T.CIAN, font=("Consolas", 10, "bold"))
 
@@ -381,6 +401,11 @@ class Dashboard:
         self.escribir("#E1" if self.evasion else "#E0")
         self.btn_evasion.config(text=f"Evasión: {'ON' if self.evasion else 'OFF'}")
 
+    def alternar_borde(self):
+        self.borde = not self.borde
+        self.escribir("#B1" if self.borde else "#B0")
+        self.btn_borde.config(text=f"Borde: {'ON' if self.borde else 'OFF'}")
+
     def cambio_manejo(self):
         if self.manejo.get() == "xbox" and self.xbox is None:
             try:
@@ -406,6 +431,7 @@ class Dashboard:
         arrancar ("Carro listo"), porque si arranco despues de conectar se pierde."""
         self.escribir("#H1" if self.asistencia else "#H0")
         self.escribir("#E1" if self.evasion else "#E0")
+        self.escribir("#B1" if self.borde else "#B0")
         self.escribir("#L1")                   # registro de entradas a 50 Hz
         cal = calibrar_mag.cargar()            # correccion de canto guardada
         if cal:
@@ -889,7 +915,8 @@ class Dashboard:
                      "pd": int(c["pd"]) / 10.0, "pi": int(c["pi"]) / 10.0, "us": int(c["us"]) / 10.0,
                      "md": c.get("md", "?"), "wp": c.get("wp", "0/0"),
                      "gy": (c["gy"] == "1") if "gy" in c else None,
-                     "ef": int(c["ef"]) if c.get("ef", "").isdigit() else None}
+                     "ef": int(c["ef"]) if c.get("ef", "").isdigit() else None,
+                     "piso": piso_de(c)}
             except (KeyError, ValueError):
                 return
             t = time.monotonic() - self.t0
@@ -1130,6 +1157,23 @@ class Dashboard:
         c.create_text(w - 8, h - 10, text=f"{self.escala:.0f} px/m", anchor="e", fill=T.TEXTO_TENUE,
                       font=("Consolas", 8))
 
+    @staticmethod
+    def texto_piso(p):
+        """Fila PISO del panel: lectura de cada lado contra el piso normal aprendido."""
+        piso = p.get("piso") if p else None
+        if not piso:
+            return {"text": "-", "fg": T.TEXTO}
+        partes = []
+        for k, (nombre, bit) in enumerate((("izq", 1), ("der", 2))):
+            cm = piso[nombre]
+            lectura = "sin eco" if cm < 0 else f"{cm:.1f}"
+            base = piso["base"][k]
+            normal = f" ({base:.1f})" if base > 0 else " (aprendiendo)"
+            borde = " BORDE" if piso["borde"] & bit else ""
+            partes.append(f"{nombre} {lectura}{normal}{borde}")
+        return {"text": "  ·  ".join(partes) + " cm",
+                "fg": T.ROJO if piso["borde"] else T.TEXTO}
+
     def refrescar(self):
         p = self.pose
         with self.datos_lock:
@@ -1171,6 +1215,7 @@ class Dashboard:
         else:
             self.valores["gps"].config(text=f"{g.get('estado', '-')} {g.get('SAT', '')}")
             self.valores["gpspos"].config(text="-")
+        self.valores["piso"].config(**self.texto_piso(p))
         sat = g.get("SAT", "-")
         self.kpi["gps"].unidad = f"HDOP {g.get('HDOP', '-')}" if fix else "sin posición"
         self.kpi["gps"].actualizar(sat, [])
