@@ -91,7 +91,7 @@ Después de soltar el botón, el LED parpadea 1.5 s antes de que el carro se mue
 
 El programa `IDE/Control Car/Control_PC/control_carro.py` permite avanzar y girar a la vez, con velocidad proporcional. No necesita instalar nada además de Python.
 
-Se abre con doble clic en **`Iniciar control.bat`** (o con `python control_carro.py`). Primero pregunta por dónde conectarse: **WiFi** (red `CocheAutonomo` de la ESP32, con el sketch `ESP32_Puente_WiFi` cargado), **Bluetooth** (COM10, sketch `ESP32_Puente_BT`) o **cable USB** (COM11, NUCLEO), útil para probar sin la ESP. Después pregunta el modo:
+Se abre con doble clic en **`Iniciar control.bat`** (o con `python control_carro.py`). Primero pregunta por dónde conectarse: **WiFi** (red `CocheAutonomo` de la ESP32, con el sketch `ESP32_Puente_WiFi` cargado), **Bluetooth** (COM5, sketch `ESP32_Puente_BT`) o **cable USB** (COM11, NUCLEO), útil para probar sin la ESP. Después pregunta el modo:
 
 | Modo | Manejo | Botones / teclas |
 |---|---|---|

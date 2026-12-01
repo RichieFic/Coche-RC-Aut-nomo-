@@ -1317,7 +1317,7 @@ class Dashboard:
 
 def main():
     ap = argparse.ArgumentParser(description="Dashboard del carro autonomo")
-    ap.add_argument("--puerto", help="WIFI, COM10 = Bluetooth (ESP32), COM11 = cable USB (NUCLEO)")
+    ap.add_argument("--puerto", help="WIFI, COM5 = Bluetooth (ESP32), COM11 = cable USB (NUCLEO)")
     ap.add_argument("--ip", default=cc.WIFI_DIRECCION)
     ap.add_argument("--baud", type=int, default=115200)
     args = ap.parse_args()

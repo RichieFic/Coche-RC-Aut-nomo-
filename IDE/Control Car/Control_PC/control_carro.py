@@ -18,7 +18,7 @@ Uso (o doble clic en "Iniciar control.bat"):
     python control_carro.py --puerto COM11  (por cable USB a la NUCLEO)
     python control_carro.py --puerto wifi   (red WiFi "CocheAutonomo" de la ESP32)
     python control_carro.py --modo xbox
-    python control_carro.py --modo teclado --puerto COM10
+    python control_carro.py --modo teclado --puerto COM5
     python control_carro.py --simular       (sin carro: muestra lo que mandaria)
 
 Opciones utiles:
@@ -377,7 +377,7 @@ WIFI_PUERTO = 3333
 def elegir_puerto():
     print("Por donde te conectas al carro?")
     print("  1) WiFi (red CocheAutonomo de la ESP32)")
-    print("  2) Bluetooth (ESP32)      -> COM10")
+    print("  2) Bluetooth (ESP32)      -> COM5")
     print("  3) Cable USB (NUCLEO)     -> COM11")
     print("  4) Otro puerto COM")
     while True:
@@ -385,7 +385,7 @@ def elegir_puerto():
         if r == "1":
             return "WIFI"
         if r == "2":
-            return "COM10"
+            return "COM5"
         if r == "3":
             return "COM11"
         if r == "4":
@@ -528,7 +528,7 @@ def modo_angulo(puerto, args):
 def main():
     ap = argparse.ArgumentParser(description="Control del carro autonomo desde la compu")
     ap.add_argument("--modo", choices=["xbox", "teclado", "angulo"])
-    ap.add_argument("--puerto", help="WIFI, COM10 = Bluetooth (ESP32), COM11 = cable USB (NUCLEO)")
+    ap.add_argument("--puerto", help="WIFI, COM5 = Bluetooth (ESP32), COM11 = cable USB (NUCLEO)")
     ap.add_argument("--ip", default=WIFI_DIRECCION, help="direccion de la ESP32 por WiFi")
     ap.add_argument("--consola", action="store_true",
                     help="control de angulo en modo texto, sin ventana ni grafica")
