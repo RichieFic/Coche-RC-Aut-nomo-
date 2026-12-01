@@ -59,12 +59,13 @@ PREFIJOS_MENSAJE = ("RUTA", "ODO", "ANG:", "CONTROL", "ASISTENCIA", "EVASION", "
 
 
 def piso_de(c):
-    """Sensores de piso de la linea P: (bi, bd, pb, bb) o None si el firmware no los manda."""
-    if "bi" not in c or "bd" not in c:
+    """Sensores de piso del brazo en la linea P: bi = interior (junto al carro),
+    be = exterior (punta), pb = piso normal de cada uno, bb = borde visto (1 int, 2 ext)."""
+    if "bi" not in c or "be" not in c:
         return None
     try:
         base = [int(v) / 10.0 for v in c.get("pb", "0,0").split(",")[:2]]
-        return {"izq": int(c["bi"]) / 10.0, "der": int(c["bd"]) / 10.0,
+        return {"int": int(c["bi"]) / 10.0, "ext": int(c["be"]) / 10.0,
                 "base": base if len(base) == 2 else [0.0, 0.0], "borde": int(c.get("bb", "0"))}
     except ValueError:
         return None
@@ -1164,15 +1165,16 @@ class Dashboard:
         if not piso:
             return {"text": "-", "fg": T.TEXTO}
         partes = []
-        for k, (nombre, bit) in enumerate((("izq", 1), ("der", 2))):
+        for k, (nombre, bit) in enumerate((("int", 1), ("ext", 2))):
             cm = piso[nombre]
             lectura = "sin eco" if cm < 0 else f"{cm:.1f}"
             base = piso["base"][k]
             normal = f" ({base:.1f})" if base > 0 else " (aprendiendo)"
             borde = " BORDE" if piso["borde"] & bit else ""
             partes.append(f"{nombre} {lectura}{normal}{borde}")
-        return {"text": "  ·  ".join(partes) + " cm",
-                "fg": T.ROJO if piso["borde"] else T.TEXTO}
+        # Solo el exterior sin piso = el borde esta entre los dos sensores: bien (amarillo)
+        color = T.ROJO if piso["borde"] & 1 else (T.AMARILLO if piso["borde"] else T.TEXTO)
+        return {"text": "  ·  ".join(partes) + " cm", "fg": color}
 
     def refrescar(self):
         p = self.pose

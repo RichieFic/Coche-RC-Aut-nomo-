@@ -52,37 +52,41 @@ volatile uint32_t us_t_baja = 0U;
 volatile uint8_t us_flancos = 0U;             /* 0 espera subida, 1 espera bajada, 2 listo */
 uint8_t us_midiendo = 0U;
 uint32_t us_inicio_ms = 0U;
-/* Sensores de PISO: dos HC-SR04 a los lados apuntando al suelo, para ver el borde
- * de la banqueta. Se disparan despues del frontal, uno tras otro (el piso esta
- * cerca: el eco tarda ~1 ms). ECHO con divisor de voltaje, como el frontal. */
+/* Sensores de PISO: dos HC-SR04 en un brazo a un costado, apuntando al suelo: uno
+ * junto al carro (interior) y otro en la punta (exterior). Asi se sabe que tan
+ * cerca esta el borde de la banqueta. Se disparan despues del frontal, uno tras
+ * otro (el piso esta cerca: el eco tarda ~1 ms). ECHO con divisor de voltaje. */
 #define PISO_TRIG1_PORT               GPIOC
-#define PISO_TRIG1_PIN                GPIO_PIN_0    /* sensor nuevo 1: TRIG PC0, ECHO PA6 */
+#define PISO_TRIG1_PIN                GPIO_PIN_0    /* sensor 1 (punta del brazo): TRIG PC0, ECHO PA6 */
 #define PISO_ECHO1_PORT               GPIOA
 #define PISO_ECHO1_PIN                GPIO_PIN_6
 #define PISO_TRIG2_PORT               GPIOC
-#define PISO_TRIG2_PIN                GPIO_PIN_2    /* sensor nuevo 2: TRIG PC2, ECHO PA7 */
+#define PISO_TRIG2_PIN                GPIO_PIN_2    /* sensor 2 (junto al carro): TRIG PC2, ECHO PA7 */
 #define PISO_ECHO2_PORT               GPIOA
 #define PISO_ECHO2_PIN                GPIO_PIN_7
-#define PISO_1_ES_IZQUIERDO           1U      /* 1: el sensor 1 va a la IZQUIERDA del frente nuevo; 0: a la derecha */
+#define PISO_1_ES_EXTERIOR            1U      /* 1: el sensor 1 es el de la punta del brazo; 0: el de junto al carro */
+#define PISO_BRAZO_IZQUIERDA          1U      /* 1: el brazo sale a la IZQUIERDA del frente nuevo; 0: a la derecha */
 #define PISO_ESPERA_MAX_MS            8U      /* sin eco en 8 ms (~1.3 m) = -1 (no hay piso cerca) */
 #define PISO_BORDE_CM                 5.0f    /* piso mas lejos que lo normal + esto = borde */
 #define PISO_BASE_MUESTRAS            10U     /* lecturas para aprender la altura normal del piso */
 #define PISO_CONFIRMA                 2U      /* lecturas seguidas para dar por visto el borde */
-#define PISO_GIRO_PCT                 20.0f   /* ruta: diferencia entre ruedas para alejarse del borde */
-#define PISO_AVANCE_MAX               50      /* ruta: velocidad maxima mientras ve un borde */
+#define PISO_GIRO_PCT                 20.0f   /* ruta: el interior ve el borde -> alejarse con esto */
+#define PISO_AVANCE_MAX               50      /* ...y a esta velocidad maxima */
+#define PISO_GIRO_FUERTE_PCT          35.0f   /* los dos ven el borde (rueda en la orilla) */
+#define PISO_AVANCE_FUERTE_MAX        40
 volatile uint32_t piso_t_sube[2] = {0U, 0U};  /* por sensor fisico (0 = nuevo 1, 1 = nuevo 2) */
 volatile uint32_t piso_t_baja[2] = {0U, 0U};
 volatile uint8_t piso_flancos[2] = {0U, 0U};
 int8_t piso_midiendo = -1;                     /* sensor fisico midiendo (-1 = ninguno) */
 uint32_t piso_inicio_ms = 0U;
 uint8_t piso_siguiente = 0U;                   /* 0 = ninguno pendiente, 1/2 = sensor a disparar */
-/* Por lado LOGICO: 0 = izquierdo, 1 = derecho */
+/* Por posicion: 0 = interior (junto al carro), 1 = exterior (punta del brazo) */
 float piso_cm[2] = {-1.0f, -1.0f};             /* ultima lectura (-1 = sin eco) */
 float piso_base_cm[2] = {0.0f, 0.0f};          /* altura normal del piso (aprendida) */
 float piso_base_suma[2] = {0.0f, 0.0f};
 uint8_t piso_base_n[2] = {0U, 0U};             /* >= PISO_BASE_MUESTRAS: base lista */
 uint8_t piso_cuenta[2] = {0U, 0U};
-uint8_t piso_borde[2] = {0U, 0U};              /* 1 = ve el borde de ese lado */
+uint8_t piso_borde[2] = {0U, 0U};              /* 1 = ese sensor ve el borde (no hay piso) */
 uint8_t piso_activo = 1U;                      /* #B1 / #B0: alejarse del borde en la ruta */
 /* 1 = la telemetria se encola y sale por interrupcion (no detiene el lazo);
  * 0 = HAL_UART_Transmit bloqueante original. */
@@ -330,8 +334,7 @@ int8_t ruta_evasion_lado = 0;           /* +1 izquierda, -1 derecha (ultimo rode
 uint8_t ruta_desvio_fin = 0U;           /* indice despues de los puntos del rodeo (0 = ninguno) */
 uint8_t ruta_rodeo_avisado = 0U;
 uint8_t ruta_evadir = 1U;               /* 1 = rodear obstaculos, 0 = solo pausar (20 cm) */
-uint8_t ruta_pausa_borde = 0U;          /* borde de los dos lados: parado */
-uint8_t ruta_borde_avisado[2] = {0U, 0U};
+uint8_t ruta_borde_nivel = 0U;          /* 0 lejos, 1 interior en el borde, 2 rueda en la orilla */
 uint32_t ruta_asentar_hasta = 0U;     /* fin de la pausa despues de pivotar */
 uint32_t ruta_tramo_ms = 0U;           /* inicio del tramo (para el arranque suave) */
 float ruta_integral = 0.0f;
@@ -1110,8 +1113,8 @@ static uint8_t Piso_Listo(void)
         return 0U;
     }
     piso_midiendo = -1;
-    lado = (s == 0U) ? ((PISO_1_ES_IZQUIERDO != 0U) ? 0U : 1U)
-                     : ((PISO_1_ES_IZQUIERDO != 0U) ? 1U : 0U);
+    lado = (s == 0U) ? ((PISO_1_ES_EXTERIOR != 0U) ? 1U : 0U)
+                     : ((PISO_1_ES_EXTERIOR != 0U) ? 0U : 1U);
     Piso_Procesar(lado, cm);
     return 1U;
 }
@@ -1720,12 +1723,12 @@ static void OdometriaPaso(void)
         float mv3[3];
         MPU9250_VectorMpu(&imuData, mv3);
         odo_telemetria_ms = ahora;
-        /* bi/bd: piso izquierdo/derecho (cm x10, -10 = sin eco); pb: altura normal
-         * aprendida (0 = aun no); bb: borde visto (1 = izquierda, 2 = derecha). */
+        /* bi/be: piso interior/exterior del brazo (cm x10, -10 = sin eco); pb: altura
+         * normal aprendida (0 = aun no); bb: borde visto (1 = interior, 2 = exterior). */
         snprintf(linea, sizeof(linea),
                  "P: x=%ld y=%ld th=%ld v=%ld rd=%ld ri=%ld pd=%ld pi=%ld us=%ld md=%s wp=%u/%u"
                  " mg=%ld mv=%u mx=%ld my=%ld mz=%ld gy=%u ef=%lu"
-                 " bi=%ld bd=%ld pb=%ld,%ld bb=%u\r\n",
+                 " bi=%ld be=%ld pb=%ld,%ld bb=%u\r\n",
                  (long)(odo_x_m * 1000.0f), (long)(odo_y_m * 1000.0f),
                  (long)(odo_theta_deg * 10.0f), (long)(odo_v_ms * 1000.0f),
                  (long)(rpm_motor_derecho * 10.0f), (long)(rpm_motor_izquierdo * 10.0f),
@@ -2049,37 +2052,25 @@ static void RutaPaso(void)
         err_izq = EnvolverDeg((atan2f(obj_dy, obj_dx) * 57.2957795f) - odo_theta_deg);
     }
 
-    /* Borde de la banqueta (sensores de piso): avisar al verlo; si se ve de los
-     * dos lados, parar hasta que se quite (al avanzar se aleja del borde mas abajo). */
-    if (piso_activo != 0U)
+    /* Borde de la banqueta (brazo con 2 sensores de piso): nivel de peligro.
+     * Exterior sin piso e interior con piso = el borde esta entre los dos: bien. */
     {
-        uint8_t l;
-        for (l = 0U; l < 2U; l++)
+        uint8_t nivel = 0U;
+        if (piso_activo != 0U)
         {
-            if ((piso_borde[l] != 0U) && (ruta_borde_avisado[l] == 0U))
-            {
-                EnviarMensajeDebug((l == 0U) ? "RUTA: borde a la izquierda, me alejo\r\n"
-                                             : "RUTA: borde a la derecha, me alejo\r\n");
-            }
-            ruta_borde_avisado[l] = piso_borde[l];
+            if ((piso_borde[0] != 0U) && (piso_borde[1] != 0U)) nivel = 2U;
+            else if (piso_borde[0] != 0U) nivel = 1U;
         }
-        if ((piso_borde[0] != 0U) && (piso_borde[1] != 0U))
+        if (nivel > ruta_borde_nivel)
         {
-            if (ruta_pausa_borde == 0U)
-            {
-                StopMotors();
-                ruta_pausa_borde = 1U;
-                EnviarMensajeDebug("RUTA: borde de los dos lados, en pausa\r\n");
-            }
-            ruta_chk_ms = ahora;       /* la pausa no cuenta como "atorado" */
-            return;
+            EnviarMensajeDebug((nivel == 2U) ? "RUTA: rueda junto al borde, me alejo fuerte\r\n"
+                                             : "RUTA: cerca del borde, me alejo\r\n");
         }
-    }
-    if (ruta_pausa_borde != 0U)
-    {
-        ruta_pausa_borde = 0U;
-        ruta_tramo_ms = ahora;
-        EnviarMensajeDebug("RUTA: piso libre, continuo\r\n");
+        else if ((nivel == 0U) && (ruta_borde_nivel != 0U))
+        {
+            EnviarMensajeDebug("RUTA: ya lejos del borde\r\n");
+        }
+        ruta_borde_nivel = nivel;
     }
 
     /* Obstaculo enfrente al avanzar: frenar; si se quita, seguir; si sigue ahi
@@ -2221,12 +2212,15 @@ static void RutaPaso(void)
         }
         if (c > RUTA_CORR_MAX_LINEA) c = RUTA_CORR_MAX_LINEA;
         if (c < -RUTA_CORR_MAX_LINEA) c = -RUTA_CORR_MAX_LINEA;
-        /* Borde de un lado: girar hacia el otro y bajar la velocidad mientras se vea
-         * (c > 0 = a la derecha). La odometria sigue contando el desvio. */
-        if ((piso_activo != 0U) && ((piso_borde[0] != 0U) != (piso_borde[1] != 0U)))
+        /* Cerca del borde: girar hacia el lado contrario al brazo y bajar la
+         * velocidad mientras dure (c > 0 = a la derecha). La odometria sigue
+         * contando el desvio, asi que la X no cambia. */
+        if (ruta_borde_nivel != 0U)
         {
-            c += (piso_borde[0] != 0U) ? PISO_GIRO_PCT : -PISO_GIRO_PCT;
-            if (avance > PISO_AVANCE_MAX) avance = PISO_AVANCE_MAX;
+            float g = (ruta_borde_nivel == 2U) ? PISO_GIRO_FUERTE_PCT : PISO_GIRO_PCT;
+            int32_t vmax = (ruta_borde_nivel == 2U) ? PISO_AVANCE_FUERTE_MAX : PISO_AVANCE_MAX;
+            c += (PISO_BRAZO_IZQUIERDA != 0U) ? g : -g;
+            if (avance > vmax) avance = vmax;
         }
         izq = avance + (int32_t)c;
         der = avance - (int32_t)c;
@@ -4026,9 +4020,7 @@ int main(void)
                 ruta_evasion_lado = 0;
                 ruta_desvio_fin = 0U;
                 ruta_rodeo_avisado = 0U;
-                ruta_pausa_borde = 0U;
-                ruta_borde_avisado[0] = 0U;
-                ruta_borde_avisado[1] = 0U;
+                ruta_borde_nivel = 0U;
                 Piso_Reaprender();         /* el carro esta en la X, sobre la banqueta */
                 ruta_integral = 0.0f;
                 ruta_quieto = 0U;
