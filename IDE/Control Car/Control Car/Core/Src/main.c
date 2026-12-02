@@ -78,10 +78,11 @@ uint32_t us_inicio_ms = 0U;
 #define PISO_RETRO_M                  0.25f   /* el de JUNTO AL CARRO ve el borde: retroceder esto en recta */
 #define PISO_RETRO_PWM                40      /* % en reversa */
 #define PISO_RETRO_MAX_MS             2500U   /* limite de la reversa (si no avanza) */
-#define PISO_DESVIO_ADELANTE_M        0.60f   /* despues: punto 0.6 m adelante... */
-#define PISO_DESVIO_LADO_M            0.30f   /* ...y 0.3 m lejos del borde (~27 grados: sin pivotar en la orilla) */
 #define PISO_MANIOBRAS_MAX            5U      /* por parada; despues se detiene la ruta (lejos del borde) */
-#define PISO_GIRO90_AVANCE_M          0.50f   /* la PUNTA ve el borde: frenar, girar 90 grados y avanzar esto */
+#define PISO_GIRO_DEG                 45.0f   /* borde: frenar y girar esto lejos de la orilla... */
+#define PISO_AVANCE_M                 0.50f   /* ...avanzar esto en recta con ese rumbo y regresar a la ruta */
+#define PISO_AVANCE_PWM               45      /* % al avanzar (a menos de ~40 % los desniveles de 3 mm lo frenan) */
+#define PISO_AVANCE_MAX_MS            4000U
 #define PISO_RETRO_GIRO_MAX_DEG       10.0f   /* al retroceder: si el rumbo cambia mas, las ruedas de la
                                                * orilla no agarran: dejar de retroceder */
 #define PISO_BASE_DIF_MAX             4.0f    /* los dos sensores van a la misma altura (+-2 cm) */
@@ -352,6 +353,11 @@ float ruta_retro_x0 = 0.0f;
 float ruta_retro_y0 = 0.0f;
 float ruta_retro_th0 = 0.0f;
 uint8_t ruta_retro_parar = 0U;          /* al terminar de retroceder: detener la ruta */
+uint8_t ruta_man = 0U;                  /* maniobra del borde: 0 no, 1 girando, 2 avanzando */
+float ruta_man_obj = 0.0f;              /* rumbo objetivo del giro (izq +) */
+float ruta_man_x0 = 0.0f;
+float ruta_man_y0 = 0.0f;
+uint32_t ruta_man_desde = 0U;
 uint8_t ruta_borde_maniobras = 0U;      /* retrocesos antes de la siguiente parada */
 uint32_t ruta_asentar_hasta = 0U;     /* fin de la pausa despues de pivotar */
 uint32_t ruta_tramo_ms = 0U;           /* inicio del tramo (para el arranque suave) */
@@ -1954,6 +1960,98 @@ static uint8_t RutaIniciarRodeo(void)
     return 1U;
 }
 
+/* Maniobra del borde: frenar, girar PISO_GIRO_DEG lejos de la orilla, avanzar
+ * PISO_AVANCE_M en recta y regresar a la ruta desde donde quede. Es una secuencia
+ * directa (sin puntos en la ruta), asi no depende de "alcanzar" un punto. */
+static void RutaManiobraIniciar(uint32_t ahora)
+{
+    StopMotors();
+    ruta_man = 1U;
+    ruta_man_obj = odo_theta_deg + ((PISO_BRAZO_IZQUIERDA != 0U) ? -PISO_GIRO_DEG : PISO_GIRO_DEG);
+    ruta_man_desde = ahora;
+    ruta_integral = 0.0f;
+    ruta_quieto = 0U;
+    ruta_girando = 0U;
+    ruta_pausa_obstaculo = 0U;
+    ruta_borde_nivel = 0U;
+}
+static void RutaManiobraTerminar(uint32_t ahora)
+{
+    StopMotors();
+    ruta_man = 0U;
+    /* Regresar a la ruta: el tramo nuevo sale de aqui hacia el punto que tocaba. */
+    ruta_ax = odo_x_m;
+    ruta_ay = odo_y_m;
+    ruta_girando = 0U;
+    ruta_integral = 0.0f;
+    ruta_quieto = 0U;
+    ruta_dist_prev = 1000.0f;
+    ruta_alejando = 0U;
+    ruta_chk_dist = 1000.0f;
+    ruta_chk_ms = ahora;
+    ruta_tramo_ms = ahora;
+    ruta_asentar_hasta = ahora + RUTA_ASENTAR_MS;
+    piso_cuenta[0] = 0U;
+    piso_borde[0] = 0U;
+    piso_cuenta[1] = 0U;
+    piso_borde[1] = 0U;
+    EnviarMensajeDebug("RUTA: regreso a la ruta\r\n");
+}
+static void RutaManiobraPaso(uint32_t ahora, float dt)
+{
+    if (ruta_man == 1U)
+    {
+        /* Girar en su lugar al rumbo objetivo (PID de angulo, + = derecha). */
+        float err = EnvolverDeg(ruta_man_obj - odo_theta_deg);   /* + = izquierda */
+        float u;
+        if ((piso_activo != 0U) && (piso_borde[0] != 0U))
+        {
+            ruta_man = 0U;              /* la rueda llego a la orilla: la emergencia decide */
+            return;
+        }
+        if (fabsf(err) < RUTA_GIRO_SALIR_DEG)
+        {
+            StopMotors();
+            ruta_man = 2U;
+            ruta_man_x0 = odo_x_m;
+            ruta_man_y0 = odo_y_m;
+            ruta_man_desde = ahora;
+            return;
+        }
+        if ((ahora - ruta_man_desde) > RUTA_GIRO_MAX_MS)
+        {
+            StopMotors();
+            ruta_man = 0U;
+            ruta_activa = 0U;
+            EnviarMensajeDebug("RUTA: detenida, el giro para alejarse del borde no termina\r\n");
+            return;
+        }
+        u = PidAngulo(-err, -RateFuenteDps(), dt, &ruta_integral, &ruta_quieto);
+        if (u > RUTA_PIVOTE_U_MAX) u = RUTA_PIVOTE_U_MAX;
+        if (u < -RUTA_PIVOTE_U_MAX) u = -RUTA_PIVOTE_U_MAX;
+        AnguloAplicarSalida(u);
+        return;
+    }
+    {
+        /* Avanzar en recta con el rumbo nuevo, hasta PISO_AVANCE_M. */
+        float rx = odo_x_m - ruta_man_x0;
+        float ry = odo_y_m - ruta_man_y0;
+        uint8_t obstaculo = ((us_ultima_cm >= 2.0f) && (us_ultima_cm <= RUTA_PAUSA_SIN_RODEO_CM)) ? 1U : 0U;
+        uint8_t borde = ((piso_activo != 0U) && ((piso_borde[0] != 0U) || (piso_borde[1] != 0U))) ? 1U : 0U;
+        float c;
+        if ((sqrtf((rx * rx) + (ry * ry)) >= PISO_AVANCE_M) ||
+            ((ahora - ruta_man_desde) > PISO_AVANCE_MAX_MS) || (obstaculo != 0U) || (borde != 0U))
+        {
+            RutaManiobraTerminar(ahora);
+            return;
+        }
+        c = RUTA_KP_LINEA * EnvolverDeg(odo_theta_deg - ruta_man_obj);   /* c > 0 = a la derecha */
+        if (c > 20.0f) c = 20.0f;
+        if (c < -20.0f) c = -20.0f;
+        SetMotoresConSigno(PISO_AVANCE_PWM + (int32_t)c, PISO_AVANCE_PWM - (int32_t)c);
+    }
+}
+
 static void RutaPaso(void)
 {
     uint32_t ahora = HAL_GetTick();
@@ -1990,6 +2088,14 @@ static void RutaPaso(void)
         return;
     }
 
+    /* Maniobra del borde en curso (girar, avanzar y regresar). */
+    if (ruta_man != 0U)
+    {
+        RutaManiobraPaso(ahora, dt);
+        ruta_chk_ms = ahora;
+        return;
+    }
+
     /* Retroceso de emergencia (el sensor de junto al carro vio el borde): en recta,
      * manteniendo el rumbo, hasta PISO_RETRO_M; luego un desvio lejos del borde. */
     if (ruta_retro != 0U)
@@ -2011,15 +2117,7 @@ static void RutaPaso(void)
                 EnviarMensajeDebug("RUTA: detenida (demasiadas veces junto al borde); me aleje antes de parar\r\n");
                 return;
             }
-            if (RutaInsertarDesvio((PISO_BRAZO_IZQUIERDA != 0U) ? -1 : 1,
-                                   PISO_DESVIO_ADELANTE_M, PISO_DESVIO_LADO_M,
-                                   PISO_DESVIO_ADELANTE_M) == 0U)
-            {
-                ruta_activa = 0U;
-                EnviarMensajeDebug("RUTA: detenida, sin espacio para alejarse del borde\r\n");
-                return;
-            }
-            ruta_asentar_hasta = ahora + RUTA_ASENTAR_MS;
+            RutaManiobraIniciar(ahora);    /* despues de retroceder: girar, avanzar y regresar */
             return;
         }
         {
@@ -2192,11 +2290,11 @@ static void RutaPaso(void)
     }
 
     /* Borde de la banqueta (brazo con 2 sensores de piso):
-     *  - la PUNTA ve el borde -> frenar, girar 90 grados lejos del borde, avanzar
-     *    PISO_GIRO90_AVANCE_M y regresar a la ruta (punto de paso a un lado);
+     *  - la PUNTA ve el borde -> frenar (sin retroceder), girar PISO_GIRO_DEG lejos
+     *    del borde, avanzar PISO_AVANCE_M y regresar a la ruta (RutaManiobra*);
      *  - el de JUNTO AL CARRO ve el borde (emergencia: la rueda ya esta en la
-     *    orilla) -> parar, retroceder en recta y desviarse; no girar con una rueda
-     *    sin agarre (asi se cayo el 2026-12-02).
+     *    orilla) -> parar, retroceder en recta y luego la misma maniobra; no girar
+     *    con una rueda sin agarre (asi se cayo el 2026-12-02).
      * Tras PISO_MANIOBRAS_MAX antes de la siguiente parada se detiene la ruta, pero
      * nunca con la rueda en la orilla: primero retrocede. */
     if (piso_activo != 0U)
@@ -2217,7 +2315,7 @@ static void RutaPaso(void)
             EnviarMensajeDebug("RUTA: borde junto a la rueda, retrocedo y me alejo\r\n");
             return;
         }
-        if ((piso_borde[1] != 0U) && (ruta_girando == 0U) && (ruta_idx >= ruta_desvio_fin))
+        if ((piso_borde[1] != 0U) && (ruta_girando == 0U))
         {
             if (ruta_borde_maniobras >= PISO_MANIOBRAS_MAX)
             {
@@ -2227,21 +2325,8 @@ static void RutaPaso(void)
                 return;
             }
             ruta_borde_maniobras++;
-            StopMotors();
-            piso_cuenta[1] = 0U;
-            piso_borde[1] = 0U;
-            /* Un solo punto al lado (el segundo queda encima): pivote de 90 grados,
-             * avanzar y despues seguir al punto que tocaba. */
-            if (RutaInsertarDesvio((PISO_BRAZO_IZQUIERDA != 0U) ? -1 : 1,
-                                   0.0f, PISO_GIRO90_AVANCE_M, 0.0f) == 0U)
-            {
-                ruta_activa = 0U;
-                EnviarMensajeDebug("RUTA: detenida, sin espacio para alejarse del borde\r\n");
-                return;
-            }
-            ruta_asentar_hasta = ahora + RUTA_ASENTAR_MS;
-            ruta_borde_nivel = 0U;
-            EnviarMensajeDebug("RUTA: la punta ve el borde, giro 90 y me alejo\r\n");
+            RutaManiobraIniciar(ahora);
+            EnviarMensajeDebug("RUTA: la punta ve el borde, freno, giro 45 y me alejo\r\n");
             return;
         }
         if ((piso_borde[1] != 0U) && (ruta_borde_nivel == 0U))
@@ -4207,6 +4292,7 @@ int main(void)
                 ruta_borde_nivel = 0U;
                 ruta_retro = 0U;
                 ruta_retro_parar = 0U;
+                ruta_man = 0U;
                 ruta_borde_maniobras = 0U;
                 Piso_Reaprender();         /* el carro esta en la X, sobre la banqueta */
                 ruta_integral = 0.0f;
