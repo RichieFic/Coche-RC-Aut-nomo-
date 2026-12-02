@@ -7,7 +7,7 @@
  * puente Bluetooth (letras de comando y lineas "#M..."), y la telemetria del
  * STM32 regresa a la compu.
  *
- *   Red:         CocheAutonomo
+ *   Red:         ElCarritoNosOdia
  *   Contrasena:  carro1234      (cambiala abajo si quieres; minimo 8 caracteres)
  *   Direccion:   192.168.4.1, puerto 3333
  *
@@ -23,7 +23,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 
-const char* RED_NOMBRE = "CocheAutonomo";
+const char* RED_NOMBRE = "ElCarritoNosOdia";
 const char* RED_CONTRASENA = "carro1234";
 const uint16_t PUERTO_TCP = 3333;
 

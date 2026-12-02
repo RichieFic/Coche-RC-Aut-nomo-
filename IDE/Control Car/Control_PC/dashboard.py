@@ -1410,7 +1410,7 @@ def main():
     except OSError as e:
         print(f"ERROR: no se pudo conectar ({e}).")
         if puerto_nombre == "WIFI":
-            print("Revisa que la compu este en la red 'CocheAutonomo'.")
+            print("Revisa que la compu este en la red 'ElCarritoNosOdia'.")
         return 1
     print("Conectado. Abriendo el dashboard...")
     try:

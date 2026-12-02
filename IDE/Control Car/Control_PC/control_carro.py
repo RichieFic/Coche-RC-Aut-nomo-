@@ -16,7 +16,7 @@ No necesita instalar nada: usa solo Python y funciones de Windows.
 Uso (o doble clic en "Iniciar control.bat"):
     python control_carro.py                 (pregunta el puerto y el modo)
     python control_carro.py --puerto COM11  (por cable USB a la NUCLEO)
-    python control_carro.py --puerto wifi   (red WiFi "CocheAutonomo" de la ESP32)
+    python control_carro.py --puerto wifi   (red WiFi "ElCarritoNosOdia" de la ESP32)
     python control_carro.py --modo xbox
     python control_carro.py --modo teclado --puerto COM5
     python control_carro.py --simular       (sin carro: muestra lo que mandaria)
@@ -376,7 +376,7 @@ WIFI_PUERTO = 3333
 
 def elegir_puerto():
     print("Por donde te conectas al carro?")
-    print("  1) WiFi (red CocheAutonomo de la ESP32)")
+    print("  1) WiFi (red ElCarritoNosOdia de la ESP32)")
     print("  2) Bluetooth (ESP32)      -> COM5")
     print("  3) Cable USB (NUCLEO)     -> COM11")
     print("  4) Otro puerto COM")
@@ -561,7 +561,7 @@ def main():
             puerto = PuertoWifi(args.ip, WIFI_PUERTO)
         except OSError as e:
             print(f"ERROR: no se pudo conectar ({e}).")
-            print("Revisa que la compu este conectada a la red WiFi 'CocheAutonomo'")
+            print("Revisa que la compu este conectada a la red WiFi 'ElCarritoNosOdia'")
             print("y que la ESP32 tenga cargado el sketch ESP32_Puente_WiFi.")
             return 1
         print("Conectado.")
