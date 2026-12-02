@@ -80,7 +80,10 @@ uint32_t us_inicio_ms = 0U;
 #define PISO_RETRO_MAX_MS             2500U   /* limite de la reversa (si no avanza) */
 #define PISO_DESVIO_ADELANTE_M        0.60f   /* despues: punto 0.6 m adelante... */
 #define PISO_DESVIO_LADO_M            0.30f   /* ...y 0.3 m lejos del borde (~27 grados: sin pivotar en la orilla) */
-#define PISO_MANIOBRAS_MAX            3U      /* por parada; despues se detiene la ruta */
+#define PISO_MANIOBRAS_MAX            5U      /* por parada; despues se detiene la ruta (lejos del borde) */
+#define PISO_GIRO90_AVANCE_M          0.50f   /* la PUNTA ve el borde: frenar, girar 90 grados y avanzar esto */
+#define PISO_RETRO_GIRO_MAX_DEG       10.0f   /* al retroceder: si el rumbo cambia mas, las ruedas de la
+                                               * orilla no agarran: dejar de retroceder */
 #define PISO_BASE_DIF_MAX             4.0f    /* los dos sensores van a la misma altura (+-2 cm) */
 volatile uint32_t piso_t_sube[2] = {0U, 0U};  /* por sensor fisico (0 = nuevo 1, 1 = nuevo 2) */
 volatile uint32_t piso_t_baja[2] = {0U, 0U};
@@ -348,6 +351,7 @@ uint32_t ruta_retro_desde = 0U;
 float ruta_retro_x0 = 0.0f;
 float ruta_retro_y0 = 0.0f;
 float ruta_retro_th0 = 0.0f;
+uint8_t ruta_retro_parar = 0U;          /* al terminar de retroceder: detener la ruta */
 uint8_t ruta_borde_maniobras = 0U;      /* retrocesos antes de la siguiente parada */
 uint32_t ruta_asentar_hasta = 0U;     /* fin de la pausa despues de pivotar */
 uint32_t ruta_tramo_ms = 0U;           /* inicio del tramo (para el arranque suave) */
@@ -1993,12 +1997,20 @@ static void RutaPaso(void)
         float rx = odo_x_m - ruta_retro_x0;
         float ry = odo_y_m - ruta_retro_y0;
         if ((sqrtf((rx * rx) + (ry * ry)) >= PISO_RETRO_M) ||
-            ((ahora - ruta_retro_desde) > PISO_RETRO_MAX_MS))
+            ((ahora - ruta_retro_desde) > PISO_RETRO_MAX_MS) ||
+            (fabsf(EnvolverDeg(odo_theta_deg - ruta_retro_th0)) > PISO_RETRO_GIRO_MAX_DEG))
         {
             StopMotors();
             ruta_retro = 0U;
             piso_cuenta[0] = 0U;          /* ver el borde de nuevo desde cero */
             piso_borde[0] = 0U;
+            if (ruta_retro_parar != 0U)
+            {
+                ruta_retro_parar = 0U;
+                ruta_activa = 0U;
+                EnviarMensajeDebug("RUTA: detenida (demasiadas veces junto al borde); me aleje antes de parar\r\n");
+                return;
+            }
             if (RutaInsertarDesvio((PISO_BRAZO_IZQUIERDA != 0U) ? -1 : 1,
                                    PISO_DESVIO_ADELANTE_M, PISO_DESVIO_LADO_M,
                                    PISO_DESVIO_ADELANTE_M) == 0U)
@@ -2180,22 +2192,19 @@ static void RutaPaso(void)
     }
 
     /* Borde de la banqueta (brazo con 2 sensores de piso):
-     *  - el de JUNTO AL CARRO ve el borde -> la rueda ya esta en la orilla: parar,
-     *    retroceder en recta y desviarse lejos del borde (no girar con una rueda
-     *    sin agarre: asi se cayo el 2026-12-02);
-     *  - solo la PUNTA lo ve -> aviso temprano: alejarse suave y bajar la velocidad. */
+     *  - la PUNTA ve el borde -> frenar, girar 90 grados lejos del borde, avanzar
+     *    PISO_GIRO90_AVANCE_M y regresar a la ruta (punto de paso a un lado);
+     *  - el de JUNTO AL CARRO ve el borde (emergencia: la rueda ya esta en la
+     *    orilla) -> parar, retroceder en recta y desviarse; no girar con una rueda
+     *    sin agarre (asi se cayo el 2026-12-02).
+     * Tras PISO_MANIOBRAS_MAX antes de la siguiente parada se detiene la ruta, pero
+     * nunca con la rueda en la orilla: primero retrocede. */
     if (piso_activo != 0U)
     {
         if (piso_borde[0] != 0U)
         {
-            if (ruta_borde_maniobras >= PISO_MANIOBRAS_MAX)
-            {
-                StopMotors();
-                ruta_activa = 0U;
-                EnviarMensajeDebug("RUTA: detenida, el borde sigue junto a la rueda\r\n");
-                return;
-            }
-            ruta_borde_maniobras++;
+            ruta_retro_parar = (ruta_borde_maniobras >= PISO_MANIOBRAS_MAX) ? 1U : 0U;
+            if (ruta_borde_maniobras < 255U) ruta_borde_maniobras++;
             StopMotors();
             ruta_retro = 1U;
             ruta_retro_desde = ahora;
@@ -2206,6 +2215,33 @@ static void RutaPaso(void)
             ruta_pausa_obstaculo = 0U;
             ruta_borde_nivel = 0U;
             EnviarMensajeDebug("RUTA: borde junto a la rueda, retrocedo y me alejo\r\n");
+            return;
+        }
+        if ((piso_borde[1] != 0U) && (ruta_girando == 0U) && (ruta_idx >= ruta_desvio_fin))
+        {
+            if (ruta_borde_maniobras >= PISO_MANIOBRAS_MAX)
+            {
+                StopMotors();
+                ruta_activa = 0U;
+                EnviarMensajeDebug("RUTA: detenida (demasiadas veces junto al borde)\r\n");
+                return;
+            }
+            ruta_borde_maniobras++;
+            StopMotors();
+            piso_cuenta[1] = 0U;
+            piso_borde[1] = 0U;
+            /* Un solo punto al lado (el segundo queda encima): pivote de 90 grados,
+             * avanzar y despues seguir al punto que tocaba. */
+            if (RutaInsertarDesvio((PISO_BRAZO_IZQUIERDA != 0U) ? -1 : 1,
+                                   0.0f, PISO_GIRO90_AVANCE_M, 0.0f) == 0U)
+            {
+                ruta_activa = 0U;
+                EnviarMensajeDebug("RUTA: detenida, sin espacio para alejarse del borde\r\n");
+                return;
+            }
+            ruta_asentar_hasta = ahora + RUTA_ASENTAR_MS;
+            ruta_borde_nivel = 0U;
+            EnviarMensajeDebug("RUTA: la punta ve el borde, giro 90 y me alejo\r\n");
             return;
         }
         if ((piso_borde[1] != 0U) && (ruta_borde_nivel == 0U))
@@ -4170,6 +4206,7 @@ int main(void)
                 ruta_rodeo_avisado = 0U;
                 ruta_borde_nivel = 0U;
                 ruta_retro = 0U;
+                ruta_retro_parar = 0U;
                 ruta_borde_maniobras = 0U;
                 Piso_Reaprender();         /* el carro esta en la X, sobre la banqueta */
                 ruta_integral = 0.0f;
