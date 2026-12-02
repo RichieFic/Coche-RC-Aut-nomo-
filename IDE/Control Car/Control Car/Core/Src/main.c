@@ -68,7 +68,7 @@ uint32_t us_inicio_ms = 0U;
 #define PISO_BRAZO_IZQUIERDA          1U      /* 1: el brazo sale a la IZQUIERDA del frente nuevo; 0: a la derecha */
 #define PISO_ESPERA_MAX_MS            8U      /* sin eco en 8 ms (~1.3 m) = -1 (no hay piso cerca) */
 #define PISO_BORDE_CM                 5.0f    /* piso mas lejos que lo normal + esto = borde */
-#define PISO_BASE_MUESTRAS            10U     /* lecturas para aprender la altura normal del piso */
+#define PISO_BASE_MUESTRAS            11U     /* lecturas para aprender la altura normal del piso (mediana) */
 #define PISO_CONFIRMA                 2U      /* lecturas seguidas para dar por visto el borde */
 #define PISO_SIN_ECO_OLVIDAR          10U     /* lecturas seguidas sin eco (~0.7 s) para olvidar un borde */
 #define PISO_GIRO_PCT                 20.0f   /* ruta: el interior ve el borde -> alejarse con esto */
@@ -84,7 +84,7 @@ uint8_t piso_siguiente = 0U;                   /* 0 = ninguno pendiente, 1/2 = s
 /* Por posicion: 0 = interior (junto al carro), 1 = exterior (punta del brazo) */
 float piso_cm[2] = {-1.0f, -1.0f};             /* ultima lectura (-1 = sin eco) */
 float piso_base_cm[2] = {0.0f, 0.0f};          /* altura normal del piso (aprendida) */
-float piso_base_suma[2] = {0.0f, 0.0f};
+float piso_base_buf[2][PISO_BASE_MUESTRAS];   /* lecturas para la mediana */
 uint8_t piso_base_n[2] = {0U, 0U};             /* >= PISO_BASE_MUESTRAS: base lista */
 uint8_t piso_cuenta[2] = {0U, 0U};
 uint8_t piso_sin_eco[2] = {0U, 0U};            /* lecturas seguidas sin eco */
@@ -1052,11 +1052,19 @@ static void Piso_Procesar(uint8_t l, float cm)
     {
         if (cm >= 2.0f)
         {
-            piso_base_suma[l] += cm;
+            /* Insercion ordenada: al final la de en medio es la mediana. Asi una
+             * lectura suelta de 80 cm no mueve la altura normal (el promedio si). */
+            uint8_t k = piso_base_n[l];
+            while ((k > 0U) && (piso_base_buf[l][k - 1U] > cm))
+            {
+                piso_base_buf[l][k] = piso_base_buf[l][k - 1U];
+                k--;
+            }
+            piso_base_buf[l][k] = cm;
             piso_base_n[l]++;
             if (piso_base_n[l] >= PISO_BASE_MUESTRAS)
             {
-                piso_base_cm[l] = piso_base_suma[l] / (float)piso_base_n[l];
+                piso_base_cm[l] = piso_base_buf[l][PISO_BASE_MUESTRAS / 2U];
             }
         }
         piso_cuenta[l] = 0U;
@@ -1100,7 +1108,6 @@ static void Piso_Reaprender(void)
     for (l = 0U; l < 2U; l++)
     {
         piso_base_n[l] = 0U;
-        piso_base_suma[l] = 0.0f;
         piso_cuenta[l] = 0U;
         piso_borde[l] = 0U;
         piso_sin_eco[l] = 0U;
