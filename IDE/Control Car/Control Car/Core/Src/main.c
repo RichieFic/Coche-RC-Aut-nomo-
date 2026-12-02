@@ -71,6 +71,8 @@ uint32_t us_inicio_ms = 0U;
 #define PISO_BASE_MUESTRAS            11U     /* lecturas para aprender la altura normal del piso (mediana) */
 #define PISO_CONFIRMA                 2U      /* lecturas seguidas para dar por visto el borde */
 #define PISO_SIN_ECO_OLVIDAR          10U     /* lecturas seguidas sin eco (~0.7 s) para olvidar un borde */
+#define PISO_CERCA_REAPRENDER         10U     /* lecturas seguidas 3 cm MAS CERCA que lo normal (~0.7 s):
+                                               * el piso normal se aprendio mal (carro en el aire); reaprender */
 #define PISO_GIRO_PCT                 20.0f   /* ruta: el interior ve el borde -> alejarse con esto */
 #define PISO_AVANCE_MAX               50      /* ...y a esta velocidad maxima */
 #define PISO_GIRO_FUERTE_PCT          35.0f   /* los dos ven el borde (rueda en la orilla) */
@@ -88,6 +90,7 @@ float piso_base_buf[2][PISO_BASE_MUESTRAS];   /* lecturas para la mediana */
 uint8_t piso_base_n[2] = {0U, 0U};             /* >= PISO_BASE_MUESTRAS: base lista */
 uint8_t piso_cuenta[2] = {0U, 0U};
 uint8_t piso_sin_eco[2] = {0U, 0U};            /* lecturas seguidas sin eco */
+uint8_t piso_cerca[2] = {0U, 0U};              /* lecturas seguidas mas cerca que el piso normal */
 uint8_t piso_borde[2] = {0U, 0U};              /* 1 = ese sensor ve el borde (no hay piso) */
 uint8_t piso_activo = 1U;                      /* #B1 / #B0: alejarse del borde en la ruta */
 /* 1 = la telemetria se encola y sale por interrupcion (no detiene el lazo);
@@ -1086,6 +1089,24 @@ static void Piso_Procesar(uint8_t l, float cm)
         return;
     }
     piso_sin_eco[l] = 0U;
+    /* Un borde siempre se ve MAS LEJOS. Si el piso se ve mas cerca que lo normal
+     * todo el rato, la altura normal se aprendio mal: volver a aprenderla. */
+    if (cm < (piso_base_cm[l] - 3.0f))
+    {
+        if (piso_cerca[l] < 255U) piso_cerca[l]++;
+        if (piso_cerca[l] >= PISO_CERCA_REAPRENDER)
+        {
+            piso_base_n[l] = 0U;
+            piso_cerca[l] = 0U;
+            piso_cuenta[l] = 0U;
+            piso_borde[l] = 0U;
+            return;
+        }
+    }
+    else
+    {
+        piso_cerca[l] = 0U;
+    }
     borde_ahora = (cm > (piso_base_cm[l] + PISO_BORDE_CM)) ? 1U : 0U;
     if ((borde_ahora == 0U) && (fabsf(cm - piso_base_cm[l]) < 3.0f))
     {
@@ -1111,6 +1132,7 @@ static void Piso_Reaprender(void)
         piso_cuenta[l] = 0U;
         piso_borde[l] = 0U;
         piso_sin_eco[l] = 0U;
+        piso_cerca[l] = 0U;
     }
 }
 /* Termina la medicion de piso en curso (eco o tiempo agotado). Regresa 1 si termino. */
