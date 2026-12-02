@@ -73,10 +73,15 @@ uint32_t us_inicio_ms = 0U;
 #define PISO_SIN_ECO_OLVIDAR          10U     /* lecturas seguidas sin eco (~0.7 s) para olvidar un borde */
 #define PISO_CERCA_REAPRENDER         10U     /* lecturas seguidas 3 cm MAS CERCA que lo normal (~0.7 s):
                                                * el piso normal se aprendio mal (carro en el aire); reaprender */
-#define PISO_GIRO_PCT                 20.0f   /* ruta: el interior ve el borde -> alejarse con esto */
+#define PISO_GIRO_SUAVE_PCT           10.0f   /* ruta: la PUNTA ve el borde -> alejarse suave (aviso temprano) */
 #define PISO_AVANCE_MAX               50      /* ...y a esta velocidad maxima */
-#define PISO_GIRO_FUERTE_PCT          35.0f   /* los dos ven el borde (rueda en la orilla) */
-#define PISO_AVANCE_FUERTE_MAX        40
+#define PISO_RETRO_M                  0.25f   /* el de JUNTO AL CARRO ve el borde: retroceder esto en recta */
+#define PISO_RETRO_PWM                40      /* % en reversa */
+#define PISO_RETRO_MAX_MS             2500U   /* limite de la reversa (si no avanza) */
+#define PISO_DESVIO_ADELANTE_M        0.60f   /* despues: punto 0.6 m adelante... */
+#define PISO_DESVIO_LADO_M            0.30f   /* ...y 0.3 m lejos del borde (~27 grados: sin pivotar en la orilla) */
+#define PISO_MANIOBRAS_MAX            3U      /* por parada; despues se detiene la ruta */
+#define PISO_BASE_DIF_MAX             4.0f    /* los dos sensores van a la misma altura (+-2 cm) */
 volatile uint32_t piso_t_sube[2] = {0U, 0U};  /* por sensor fisico (0 = nuevo 1, 1 = nuevo 2) */
 volatile uint32_t piso_t_baja[2] = {0U, 0U};
 volatile uint8_t piso_flancos[2] = {0U, 0U};
@@ -337,7 +342,13 @@ int8_t ruta_evasion_lado = 0;           /* +1 izquierda, -1 derecha (ultimo rode
 uint8_t ruta_desvio_fin = 0U;           /* indice despues de los puntos del rodeo (0 = ninguno) */
 uint8_t ruta_rodeo_avisado = 0U;
 uint8_t ruta_evadir = 1U;               /* 1 = rodear obstaculos, 0 = solo pausar (20 cm) */
-uint8_t ruta_borde_nivel = 0U;          /* 0 lejos, 1 interior en el borde, 2 rueda en la orilla */
+uint8_t ruta_borde_nivel = 0U;          /* 1 = la punta ve el borde (alejarse suave) */
+uint8_t ruta_retro = 0U;                /* retrocediendo porque el sensor de junto al carro vio el borde */
+uint32_t ruta_retro_desde = 0U;
+float ruta_retro_x0 = 0.0f;
+float ruta_retro_y0 = 0.0f;
+float ruta_retro_th0 = 0.0f;
+uint8_t ruta_borde_maniobras = 0U;      /* retrocesos antes de la siguiente parada */
 uint32_t ruta_asentar_hasta = 0U;     /* fin de la pausa despues de pivotar */
 uint32_t ruta_tramo_ms = 0U;           /* inicio del tramo (para el arranque suave) */
 float ruta_integral = 0.0f;
@@ -1046,6 +1057,14 @@ static void Piso_Disparar(uint8_t s)
     piso_midiendo = (int8_t)s;
     piso_inicio_ms = HAL_GetTick();
 }
+/* Los dos sensores van a la misma altura: si al aprender uno quedo mucho mas
+ * lejos que el otro, estaba sobre la orilla; usar la altura del otro. */
+static void Piso_CruzarBases(void)
+{
+    if ((piso_base_n[0] < PISO_BASE_MUESTRAS) || (piso_base_n[1] < PISO_BASE_MUESTRAS)) return;
+    if (piso_base_cm[1] > (piso_base_cm[0] + PISO_BASE_DIF_MAX)) piso_base_cm[1] = piso_base_cm[0];
+    else if (piso_base_cm[0] > (piso_base_cm[1] + PISO_BASE_DIF_MAX)) piso_base_cm[0] = piso_base_cm[1];
+}
 /* Lectura nueva del lado l: aprender el piso normal y decidir si hay borde. */
 static void Piso_Procesar(uint8_t l, float cm)
 {
@@ -1068,6 +1087,7 @@ static void Piso_Procesar(uint8_t l, float cm)
             if (piso_base_n[l] >= PISO_BASE_MUESTRAS)
             {
                 piso_base_cm[l] = piso_base_buf[l][PISO_BASE_MUESTRAS / 2U];
+                Piso_CruzarBases();
             }
         }
         piso_cuenta[l] = 0U;
@@ -1808,31 +1828,18 @@ static void OdometriaPaso(void)
     }
 }
 /* ---------------- Seguimiento de la ruta por puntos ---------------- */
-/* Rodeo de un obstaculo dentro de la ruta: mete dos puntos de paso antes del punto
- * actual (marco de la odometria) y deja que el seguimiento normal los recorra:
- *   P1 = 0.35 m adelante y 0.60 m al lado (pivote de ~60 grados y 0.7 m),
- *   P2 = P1 + 1 m adelante (pasa junto al obstaculo),
- * y despues sigue al punto que tocaba. El lado es hacia donde gira la ruta despues
- * de la parada que sigue; el segundo intento va por el otro lado. Regresa 1 si
- * empezo el rodeo. */
-static uint8_t RutaIniciarRodeo(void)
+/* Mete dos puntos de paso antes del punto actual (marco de la odometria):
+ *   P1 = 'adelante' m al frente y 'lado_m' m al lado (lado: +1 izquierda, -1 derecha),
+ *   P2 = P1 + 'pasar' m al frente,
+ * quitando antes lo que quede de un desvio anterior. Manda al dashboard la linea
+ * "RUTA: rodeo ... quito N, pongo ..." para que actualice su copia. 1 = hecho. */
+static uint8_t RutaInsertarDesvio(int8_t lado, float adelante, float lado_m, float pasar)
 {
     char m[120];
-    int8_t lado;
     float th, fx, fy, x1, y1, x2, y2;
     uint8_t k;
     uint8_t quitados = 0U;
 
-    if (ruta_evasiones >= RUTA_EVADIR_MAX)
-    {
-        if (ruta_rodeo_avisado == 0U)
-        {
-            EnviarMensajeDebug("RUTA: rodeo fallido, en pausa hasta que se despeje\r\n");
-            ruta_rodeo_avisado = 1U;
-        }
-        return 0U;
-    }
-    /* Quitar lo que quede de un rodeo anterior (segundo intento). */
     if (ruta_idx < ruta_desvio_fin)
     {
         quitados = (uint8_t)(ruta_desvio_fin - ruta_idx);
@@ -1845,43 +1852,16 @@ static uint8_t RutaIniciarRodeo(void)
         ruta_n = (uint8_t)(ruta_n - quitados);
         ruta_desvio_fin = 0U;
     }
-    if ((ruta_n + 2U) > RUTA_MAX_PUNTOS)
-    {
-        ruta_evasiones = RUTA_EVADIR_MAX;
-        EnviarMensajeDebug("RUTA: sin espacio para rodear, en pausa hasta que se despeje\r\n");
-        ruta_rodeo_avisado = 1U;
-        return 0U;
-    }
-
-    if (ruta_evasiones == 0U)
-    {
-        /* Hacia donde gira la ruta en la siguiente parada (producto cruz). */
-        float giro = 0.0f;
-        uint8_t p = ruta_idx;
-        while (((p + 1U) < ruta_n) && (ruta_paso[p] != 0U)) p++;
-        if ((p + 1U) < ruta_n)
-        {
-            float ax = ((float)ruta_x_cm[p] / 100.0f) - odo_x_m;
-            float ay = ((float)ruta_y_cm[p] / 100.0f) - odo_y_m;
-            float bx = (float)(ruta_x_cm[p + 1U] - ruta_x_cm[p]) / 100.0f;
-            float by = (float)(ruta_y_cm[p + 1U] - ruta_y_cm[p]) / 100.0f;
-            giro = (ax * by) - (ay * bx);
-        }
-        lado = (giro > 0.0f) ? 1 : -1;      /* sin giro claro: por la derecha */
-    }
-    else
-    {
-        lado = (int8_t)(-ruta_evasion_lado);
-    }
+    if ((ruta_n + 2U) > RUTA_MAX_PUNTOS) return 0U;
 
     th = odo_theta_deg / 57.2957795f;
     fx = cosf(th);
     fy = sinf(th);
     /* izquierda = (-fy, fx) */
-    x1 = odo_x_m + (RUTA_EVADIR_ADELANTE_M * fx) - ((float)lado * RUTA_EVADIR_LADO_M * fy);
-    y1 = odo_y_m + (RUTA_EVADIR_ADELANTE_M * fy) + ((float)lado * RUTA_EVADIR_LADO_M * fx);
-    x2 = x1 + (RUTA_EVADIR_PASAR_M * fx);
-    y2 = y1 + (RUTA_EVADIR_PASAR_M * fy);
+    x1 = odo_x_m + (adelante * fx) - ((float)lado * lado_m * fy);
+    y1 = odo_y_m + (adelante * fy) + ((float)lado * lado_m * fx);
+    x2 = x1 + (pasar * fx);
+    y2 = y1 + (pasar * fy);
 
     for (k = ruta_n; k > ruta_idx; k--)
     {
@@ -1908,15 +1888,65 @@ static uint8_t RutaIniciarRodeo(void)
     ruta_chk_dist = 1000.0f;
     ruta_chk_ms = HAL_GetTick();
     ruta_tramo_ms = ruta_chk_ms;
-    ruta_evasiones++;
-    ruta_evasion_lado = lado;
-    /* Linea para el dashboard: quita/pone puntos en su copia de la ruta. */
     snprintf(m, sizeof(m), "RUTA: rodeo por la %s, quito %u, pongo %ld,%ld %ld,%ld cm en %u\r\n",
              (lado > 0) ? "izquierda" : "derecha", (unsigned int)quitados,
              (long)ruta_x_cm[ruta_idx], (long)ruta_y_cm[ruta_idx],
              (long)ruta_x_cm[ruta_idx + 1U], (long)ruta_y_cm[ruta_idx + 1U],
              (unsigned int)ruta_idx);
     EnviarMensajeDebug(m);
+    return 1U;
+}
+
+/* Rodeo de un obstaculo dentro de la ruta: mete dos puntos de paso antes del punto
+ * actual (marco de la odometria) y deja que el seguimiento normal los recorra:
+ *   P1 = 0.35 m adelante y 0.60 m al lado (pivote de ~60 grados y 0.7 m),
+ *   P2 = P1 + 1 m adelante (pasa junto al obstaculo),
+ * y despues sigue al punto que tocaba. El lado es hacia donde gira la ruta despues
+ * de la parada que sigue; el segundo intento va por el otro lado. Regresa 1 si
+ * empezo el rodeo. */
+static uint8_t RutaIniciarRodeo(void)
+{
+    int8_t lado;
+
+    if (ruta_evasiones >= RUTA_EVADIR_MAX)
+    {
+        if (ruta_rodeo_avisado == 0U)
+        {
+            EnviarMensajeDebug("RUTA: rodeo fallido, en pausa hasta que se despeje\r\n");
+            ruta_rodeo_avisado = 1U;
+        }
+        return 0U;
+    }
+    if (ruta_evasiones == 0U)
+    {
+        /* Hacia donde gira la ruta en la siguiente parada (producto cruz). */
+        float giro = 0.0f;
+        uint8_t p = ruta_idx;
+        if (ruta_idx < ruta_desvio_fin) p = ruta_desvio_fin;   /* saltar un desvio viejo */
+        while (((p + 1U) < ruta_n) && (ruta_paso[p] != 0U)) p++;
+        if ((p + 1U) < ruta_n)
+        {
+            float ax = ((float)ruta_x_cm[p] / 100.0f) - odo_x_m;
+            float ay = ((float)ruta_y_cm[p] / 100.0f) - odo_y_m;
+            float bx = (float)(ruta_x_cm[p + 1U] - ruta_x_cm[p]) / 100.0f;
+            float by = (float)(ruta_y_cm[p + 1U] - ruta_y_cm[p]) / 100.0f;
+            giro = (ax * by) - (ay * bx);
+        }
+        lado = (giro > 0.0f) ? 1 : -1;      /* sin giro claro: por la derecha */
+    }
+    else
+    {
+        lado = (int8_t)(-ruta_evasion_lado);
+    }
+    if (RutaInsertarDesvio(lado, RUTA_EVADIR_ADELANTE_M, RUTA_EVADIR_LADO_M, RUTA_EVADIR_PASAR_M) == 0U)
+    {
+        ruta_evasiones = RUTA_EVADIR_MAX;
+        EnviarMensajeDebug("RUTA: sin espacio para rodear, en pausa hasta que se despeje\r\n");
+        ruta_rodeo_avisado = 1U;
+        return 0U;
+    }
+    ruta_evasiones++;
+    ruta_evasion_lado = lado;
     return 1U;
 }
 
@@ -1953,6 +1983,41 @@ static void RutaPaso(void)
         StopMotors();
         ruta_activa = 0U;
         EnviarMensajeDebug("RUTA: completada\r\n");
+        return;
+    }
+
+    /* Retroceso de emergencia (el sensor de junto al carro vio el borde): en recta,
+     * manteniendo el rumbo, hasta PISO_RETRO_M; luego un desvio lejos del borde. */
+    if (ruta_retro != 0U)
+    {
+        float rx = odo_x_m - ruta_retro_x0;
+        float ry = odo_y_m - ruta_retro_y0;
+        if ((sqrtf((rx * rx) + (ry * ry)) >= PISO_RETRO_M) ||
+            ((ahora - ruta_retro_desde) > PISO_RETRO_MAX_MS))
+        {
+            StopMotors();
+            ruta_retro = 0U;
+            piso_cuenta[0] = 0U;          /* ver el borde de nuevo desde cero */
+            piso_borde[0] = 0U;
+            if (RutaInsertarDesvio((PISO_BRAZO_IZQUIERDA != 0U) ? -1 : 1,
+                                   PISO_DESVIO_ADELANTE_M, PISO_DESVIO_LADO_M,
+                                   PISO_DESVIO_ADELANTE_M) == 0U)
+            {
+                ruta_activa = 0U;
+                EnviarMensajeDebug("RUTA: detenida, sin espacio para alejarse del borde\r\n");
+                return;
+            }
+            ruta_asentar_hasta = ahora + RUTA_ASENTAR_MS;
+            return;
+        }
+        {
+            /* c > 0 = a la derecha (igual en reversa); mantener el rumbo inicial. */
+            float c = RUTA_KP_LINEA * (odo_theta_deg - ruta_retro_th0);
+            if (c > 20.0f) c = 20.0f;
+            if (c < -20.0f) c = -20.0f;
+            SetMotoresConSigno(-PISO_RETRO_PWM + (int32_t)c, -PISO_RETRO_PWM - (int32_t)c);
+        }
+        ruta_chk_ms = ahora;
         return;
     }
 
@@ -2031,6 +2096,7 @@ static void RutaPaso(void)
         ruta_ay = (float)ruta_y_cm[ruta_idx] / 100.0f;
         ruta_idx++;
         ruta_evasiones = 0U;           /* en cada parada se vale volver a rodear */
+        ruta_borde_maniobras = 0U;
         ruta_rodeo_avisado = 0U;
         ruta_integral = 0.0f;
         ruta_quieto = 0U;
@@ -2113,25 +2179,48 @@ static void RutaPaso(void)
         err_izq = EnvolverDeg((atan2f(obj_dy, obj_dx) * 57.2957795f) - odo_theta_deg);
     }
 
-    /* Borde de la banqueta (brazo con 2 sensores de piso): nivel de peligro.
-     * Exterior sin piso e interior con piso = el borde esta entre los dos: bien. */
+    /* Borde de la banqueta (brazo con 2 sensores de piso):
+     *  - el de JUNTO AL CARRO ve el borde -> la rueda ya esta en la orilla: parar,
+     *    retroceder en recta y desviarse lejos del borde (no girar con una rueda
+     *    sin agarre: asi se cayo el 2026-12-02);
+     *  - solo la PUNTA lo ve -> aviso temprano: alejarse suave y bajar la velocidad. */
+    if (piso_activo != 0U)
     {
-        uint8_t nivel = 0U;
-        if (piso_activo != 0U)
+        if (piso_borde[0] != 0U)
         {
-            if ((piso_borde[0] != 0U) && (piso_borde[1] != 0U)) nivel = 2U;
-            else if (piso_borde[0] != 0U) nivel = 1U;
+            if (ruta_borde_maniobras >= PISO_MANIOBRAS_MAX)
+            {
+                StopMotors();
+                ruta_activa = 0U;
+                EnviarMensajeDebug("RUTA: detenida, el borde sigue junto a la rueda\r\n");
+                return;
+            }
+            ruta_borde_maniobras++;
+            StopMotors();
+            ruta_retro = 1U;
+            ruta_retro_desde = ahora;
+            ruta_retro_x0 = odo_x_m;
+            ruta_retro_y0 = odo_y_m;
+            ruta_retro_th0 = odo_theta_deg;
+            ruta_girando = 0U;
+            ruta_pausa_obstaculo = 0U;
+            ruta_borde_nivel = 0U;
+            EnviarMensajeDebug("RUTA: borde junto a la rueda, retrocedo y me alejo\r\n");
+            return;
         }
-        if (nivel > ruta_borde_nivel)
+        if ((piso_borde[1] != 0U) && (ruta_borde_nivel == 0U))
         {
-            EnviarMensajeDebug((nivel == 2U) ? "RUTA: rueda junto al borde, me alejo fuerte\r\n"
-                                             : "RUTA: cerca del borde, me alejo\r\n");
+            EnviarMensajeDebug("RUTA: la punta ve el borde, me alejo suave\r\n");
         }
-        else if ((nivel == 0U) && (ruta_borde_nivel != 0U))
+        else if ((piso_borde[1] == 0U) && (ruta_borde_nivel != 0U))
         {
             EnviarMensajeDebug("RUTA: ya lejos del borde\r\n");
         }
-        ruta_borde_nivel = nivel;
+        ruta_borde_nivel = (piso_borde[1] != 0U) ? 1U : 0U;
+    }
+    else
+    {
+        ruta_borde_nivel = 0U;
     }
 
     /* Obstaculo enfrente al avanzar: frenar; si se quita, seguir; si sigue ahi
@@ -2278,10 +2367,8 @@ static void RutaPaso(void)
          * contando el desvio, asi que la X no cambia. */
         if (ruta_borde_nivel != 0U)
         {
-            float g = (ruta_borde_nivel == 2U) ? PISO_GIRO_FUERTE_PCT : PISO_GIRO_PCT;
-            int32_t vmax = (ruta_borde_nivel == 2U) ? PISO_AVANCE_FUERTE_MAX : PISO_AVANCE_MAX;
-            c += (PISO_BRAZO_IZQUIERDA != 0U) ? g : -g;
-            if (avance > vmax) avance = vmax;
+            c += (PISO_BRAZO_IZQUIERDA != 0U) ? PISO_GIRO_SUAVE_PCT : -PISO_GIRO_SUAVE_PCT;
+            if (avance > PISO_AVANCE_MAX) avance = PISO_AVANCE_MAX;
         }
         izq = avance + (int32_t)c;
         der = avance - (int32_t)c;
@@ -4082,6 +4169,8 @@ int main(void)
                 ruta_desvio_fin = 0U;
                 ruta_rodeo_avisado = 0U;
                 ruta_borde_nivel = 0U;
+                ruta_retro = 0U;
+                ruta_borde_maniobras = 0U;
                 Piso_Reaprender();         /* el carro esta en la X, sobre la banqueta */
                 ruta_integral = 0.0f;
                 ruta_quieto = 0U;
