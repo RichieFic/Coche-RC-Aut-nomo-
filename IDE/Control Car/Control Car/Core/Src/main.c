@@ -189,8 +189,6 @@ volatile uint8_t ang_rx_cero = 0U;
 #define TELE_ASISTENCIA_INICIAL 1U
 #define TELE_GIRO_UMBRAL       5       /* giro del usuario (de 100) que cuenta como "girando" */
 #define TELE_ASENTAR_MS        250U    /* tras soltar el giro, esperar antes de fijar el angulo */
-#define TELE_FACTOR_MOV        0.5f    /* avanzando: correccion entre ruedas = u * esto */
-#define TELE_CORR_MAX          50.0f
 #define TELE_TELEMETRIA_MS     500U
 uint8_t tele_asistencia = TELE_ASISTENCIA_INICIAL;
 int32_t tele_cmd_izq = 0;
@@ -1557,19 +1555,35 @@ static void TelePaso(void)
         return;
     }
 
-    /* Mantener el angulo guardado con el PID de angulo. */
+    /* Mantener el angulo guardado. */
     e = tele_ref_deg - yaw;
-    u = PidAngulo(e, vel, dt, &tele_integral, &tele_quieto);
     if (avance == 0)
     {
-        AnguloAplicarSalida(u);        /* detenido: girar sobre su eje */
+        /* Detenido: PID de angulo con banda (girar sobre su eje). */
+        u = PidAngulo(e, vel, dt, &tele_integral, &tele_quieto);
+        AnguloAplicarSalida(u);
     }
     else
     {
-        float c = u * TELE_FACTOR_MOV; /* avanzando: diferencia entre ruedas */
-        if (c > TELE_CORR_MAX) c = TELE_CORR_MAX;
-        if (c < -TELE_CORR_MAX) c = -TELE_CORR_MAX;
-        SetMotoresConSigno(avance + (int32_t)c, avance - (int32_t)c);
+        /* Avanzando o en reversa: la misma correccion continua que la ruta (sin
+         * banda muerta: la banda del PID dejaba irse hasta 2.5 grados).
+         * c > 0 = girar a la derecha, igual en reversa. */
+        float c = (RUTA_KP_LINEA * e) - (RUTA_KD_LINEA * vel);
+        if (c > RUTA_CORR_MAX_LINEA) c = RUTA_CORR_MAX_LINEA;
+        if (c < -RUTA_CORR_MAX_LINEA) c = -RUTA_CORR_MAX_LINEA;
+        u = c;
+        tele_integral = 0.0f;
+        tele_quieto = 0U;
+        {
+            int32_t izq = avance + (int32_t)c;
+            int32_t der = avance - (int32_t)c;
+            /* Si una rueda pasa de 100 %, bajar las dos para conservar la diferencia. */
+            if (izq > 100) { der -= (izq - 100); izq = 100; }
+            if (der > 100) { izq -= (der - 100); der = 100; }
+            if (izq < -100) { der -= (izq + 100); izq = -100; }
+            if (der < -100) { izq -= (der + 100); der = -100; }
+            SetMotoresConSigno(izq, der);
+        }
     }
 
     if ((ahora - tele_telemetria_ms) >= TELE_TELEMETRIA_MS)
