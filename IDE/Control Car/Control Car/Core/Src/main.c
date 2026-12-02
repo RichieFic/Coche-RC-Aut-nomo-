@@ -67,6 +67,12 @@ uint32_t us_inicio_ms = 0U;
 #define PISO_1_ES_EXTERIOR            1U      /* 1: el sensor 1 es el de la punta del brazo; 0: el de junto al carro */
 #define PISO_BRAZO_IZQUIERDA          1U      /* 1: el brazo sale a la IZQUIERDA del frente nuevo; 0: a la derecha */
 #define PISO_ESPERA_MAX_MS            8U      /* sin eco en 8 ms (~1.3 m) = -1 (no hay piso cerca) */
+/* Los tres HC-SR04 usan 40 kHz: el ultrasonido de uno rebota un rato entre el suelo,
+ * el brazo y el chasis. Con 5 ms de separacion el frontal oia a los de piso y veia
+ * obstaculos falsos (<= 35 cm en 5-30 % de las lecturas; antes 0.1-0.9 %). */
+#define PISO_TRAS_FRONTAL_MS          10U     /* del fin del frontal al primer sensor de piso */
+#define PISO_ENTRE_MS                 15U     /* entre los dos sensores de piso */
+#define FRONTAL_TRAS_PISO_MS          30U     /* del ultimo sensor de piso al siguiente frontal */
 #define PISO_BORDE_CM                 5.0f    /* piso mas lejos que lo normal + esto = borde */
 #define PISO_BASE_MUESTRAS            11U     /* lecturas para aprender la altura normal del piso (mediana) */
 #define PISO_CONFIRMA                 2U      /* lecturas seguidas para dar por visto el borde */
@@ -91,6 +97,7 @@ volatile uint32_t piso_t_baja[2] = {0U, 0U};
 volatile uint8_t piso_flancos[2] = {0U, 0U};
 int8_t piso_midiendo = -1;                     /* sensor fisico midiendo (-1 = ninguno) */
 uint32_t piso_inicio_ms = 0U;
+uint32_t us_fin_ms = 0U;                       /* fin de la ultima medicion del frontal */
 uint8_t piso_siguiente = 0U;                   /* 0 = ninguno pendiente, 1/2 = sensor a disparar */
 /* Por posicion: 0 = interior (junto al carro), 1 = exterior (punta del brazo) */
 float piso_cm[2] = {-1.0f, -1.0f};             /* ultima lectura (-1 = sin eco) */
@@ -3722,19 +3729,26 @@ int main(void)
         float distancia_cm = -1.0f;
         uint8_t us_hay_medida = 0U;
 #if (US_NO_BLOQUEANTE != 0U)
-        if ((us_midiendo == 0U) && (piso_midiendo < 0) &&
-            ((HAL_GetTick() - last_ultrasonic_time) >= US_SAMPLE_TIME_MS))
+        if ((us_midiendo == 0U) && (piso_midiendo < 0) && (piso_siguiente == 0U) &&
+            ((HAL_GetTick() - last_ultrasonic_time) >= US_SAMPLE_TIME_MS) &&
+            ((HAL_GetTick() - piso_inicio_ms) >= FRONTAL_TRAS_PISO_MS))
         {
             last_ultrasonic_time = HAL_GetTick();
             Ultrasonic_Disparar();
         }
         us_hay_medida = Ultrasonic_Listo(&distancia_cm);
-        /* Despues de cada medicion del frontal, los dos de piso, uno tras otro
-         * (nunca dos sensores escuchando a la vez). */
-        if (us_hay_medida != 0U) piso_siguiente = 1U;
+        /* Despues de cada medicion del frontal, los dos de piso, uno tras otro y con
+         * silencios entre disparos (nunca dos sensores escuchando a la vez, ni uno
+         * oyendo el rebote de otro). Con "Borde: OFF" no se disparan. */
+        if (us_hay_medida != 0U)
+        {
+            us_fin_ms = HAL_GetTick();
+            if (piso_activo != 0U) piso_siguiente = 1U;
+        }
         (void)Piso_Listo();
         if ((us_midiendo == 0U) && (piso_midiendo < 0) && (piso_siguiente != 0U) &&
-            ((HAL_GetTick() - piso_inicio_ms) >= 5U))
+            ((HAL_GetTick() - us_fin_ms) >= PISO_TRAS_FRONTAL_MS) &&
+            ((piso_siguiente == 1U) || ((HAL_GetTick() - piso_inicio_ms) >= PISO_ENTRE_MS)))
         {
             Piso_Disparar((uint8_t)(piso_siguiente - 1U));
             piso_siguiente = (piso_siguiente == 1U) ? 2U : 0U;
