@@ -307,7 +307,8 @@ float us_ultima_cm = -1.0f;            /* ultima lectura del ultrasonico (-1 = s
 #define RUTA_EVADIR_CERCA_CM   15.0f   /* durante el rodeo solo frena si algo esta muy cerca
                                         * (la esquina del obstaculo se ve de lado) */
 #define RUTA_EVADIR_MAX        2U      /* intentos por parada (el segundo, por el otro lado) */
-#define RUTA_PAUSA_SIN_RODEO_CM 20.0f  /* con el rodeo apagado (#E0): pausa como antes */
+#define RUTA_PAUSA_SIN_RODEO_CM 20.0f  /* avance de la maniobra del borde: cortar si hay algo
+                                        * (solo con #E1; con #E0 se ignora el sensor) */
 #define RUTA_ESPERA_MS_DEF     5000U   /* espera en cada waypoint (#WE<ms> la cambia) */
 #define RUTA_LLEGADA_FINAL_M   0.05f   /* paradas intermedias */
 #define RUTA_LLEGADA_META_M    0.015f  /* la meta: al poner PWM 0 el carro rueda ~1-2 cm mas
@@ -368,7 +369,7 @@ uint8_t ruta_evasiones = 0U;            /* rodeos intentados antes de la siguien
 int8_t ruta_evasion_lado = 0;           /* +1 izquierda, -1 derecha (ultimo rodeo) */
 uint8_t ruta_desvio_fin = 0U;           /* indice despues de los puntos del rodeo (0 = ninguno) */
 uint8_t ruta_rodeo_avisado = 0U;
-uint8_t ruta_evadir = 1U;               /* 1 = rodear obstaculos, 0 = solo pausar (20 cm) */
+uint8_t ruta_evadir = 1U;               /* 1 = rodear obstaculos, 0 = ignorar el sensor de enfrente */
 uint8_t ruta_borde_nivel = 0U;          /* 1 = la punta ve el borde (alejarse suave) */
 uint8_t ruta_retro = 0U;                /* retrocediendo porque el sensor de junto al carro vio el borde */
 uint32_t ruta_retro_desde = 0U;
@@ -2090,7 +2091,8 @@ static void RutaManiobraPaso(uint32_t ahora, float dt)
         /* Avanzar en recta con el rumbo nuevo, hasta PISO_AVANCE_M. */
         float rx = odo_x_m - ruta_man_x0;
         float ry = odo_y_m - ruta_man_y0;
-        uint8_t obstaculo = ((us_ultima_cm >= 2.0f) && (us_ultima_cm <= RUTA_PAUSA_SIN_RODEO_CM)) ? 1U : 0U;
+        uint8_t obstaculo = ((ruta_evadir != 0U) && (us_ultima_cm >= 2.0f) &&
+                             (us_ultima_cm <= RUTA_PAUSA_SIN_RODEO_CM)) ? 1U : 0U;
         uint8_t borde = ((piso_activo != 0U) && ((piso_borde[0] != 0U) || (piso_borde[1] != 0U))) ? 1U : 0U;
         float c;
         if ((sqrtf((rx * rx) + (ry * ry)) >= PISO_AVANCE_M) ||
@@ -2463,7 +2465,13 @@ static void RutaPaso(void)
     {
         float umbral = (ruta_evadir == 0U) ? RUTA_PAUSA_SIN_RODEO_CM :
                        ((ruta_idx < ruta_desvio_fin) ? RUTA_EVADIR_CERCA_CM : RUTA_OBSTACULO_CM);
-        uint8_t hay = ((us_ultima_cm >= 2.0f) && (us_ultima_cm <= umbral)) ? 1U : 0U;
+        /* Evasion OFF (#E0): el sensor de enfrente no cuenta (daba ecos falsos fijos). */
+        uint8_t hay = ((ruta_evadir != 0U) && (us_ultima_cm >= 2.0f) && (us_ultima_cm <= umbral)) ? 1U : 0U;
+        if ((ruta_evadir == 0U) && (ruta_pausa_obstaculo != 0U))
+        {
+            ruta_pausa_obstaculo = 0U;
+            ruta_tramo_ms = ahora;
+        }
         if (hay == 0U)
         {
             ruta_obst_desde = 0U;
@@ -4358,7 +4366,7 @@ int main(void)
             ruta_rx_evadir_nuevo = 0U;
             ruta_evadir = ruta_rx_evadir;
             EnviarMensajeDebug((ruta_evadir != 0U) ? "RUTA: rodeo de obstaculos ON\r\n"
-                                                   : "RUTA: rodeo de obstaculos OFF (solo pausa)\r\n");
+                                                   : "RUTA: obstaculos OFF (ignoro el sensor de enfrente)\r\n");
         }
         if (tele_rx_asistencia_nuevo != 0U)
         {
