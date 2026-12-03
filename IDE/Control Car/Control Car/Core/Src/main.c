@@ -277,6 +277,11 @@ float us_ultima_cm = -1.0f;            /* ultima lectura del ultrasonico (-1 = s
  * #WG recorrer la ruta, #WS detener la ruta, #O reiniciar la odometria. */
 #define RUTA_MAX_PUNTOS        40U
 #define RUTA_PASO_M            0.15f   /* punto de paso: se da por pasado a esta distancia */
+#define RUTA_PASO_ATRAS_M      0.30f   /* ...o a esta, si ya quedo detras del carro */
+#define RUTA_OBST_LLEGADA_M    0.60f   /* obstaculo a menos de esto de un waypoint intermedio:
+                                        * darlo por alcanzado en vez de rodearlo */
+#define RUTA_GIRO_SIN_FIN_DEG  450.0f  /* girando en su lugar mas que esto en un mismo tramo:
+                                        * saltar el punto (o detener si es la meta) */
 #define RUTA_LLEGADA_M         0.10f   /* distancia para dar por alcanzado un punto */
 #define RUTA_GIRO_ENTRAR_DEG   30.0f   /* si el error de rumbo pasa de esto, gira sobre su eje */
 #define RUTA_GIRO_SALIR_DEG    3.0f    /* ...y vuelve a avanzar cuando baja de esto
@@ -369,6 +374,9 @@ float ruta_retro_th0 = 0.0f;
 uint8_t ruta_retro_parar = 0U;          /* al terminar de retroceder: detener la ruta */
 uint8_t ruta_man = 0U;                  /* maniobra del borde: 0 no, 1 girando, 2 avanzando */
 float ruta_linea_deg = 0.0f;            /* giro de la linea del tramo lejos del borde (se acumula) */
+uint8_t ruta_forzar_llegada = 0U;       /* dar por alcanzado el punto actual (obstaculo encima) */
+float ruta_giro_acum = 0.0f;            /* grados girados en su lugar en el tramo actual */
+float ruta_giro_th_prev = 0.0f;
 float ruta_man_obj = 0.0f;              /* rumbo objetivo del giro (izq +) */
 float ruta_man_x0 = 0.0f;
 float ruta_man_y0 = 0.0f;
@@ -2189,12 +2197,16 @@ static void RutaPaso(void)
         float largo = sqrtf((lx * lx) + (ly * ly));
         float avance_linea = (largo > 0.01f)
             ? ((((odo_x_m - ruta_ax) * lx) + ((odo_y_m - ruta_ay) * ly)) / largo) : largo;
-        if ((dist < RUTA_PASO_M) || (avance_linea >= largo))
+        float atras = (dx * cosf(odo_theta_deg / 57.2957795f)) + (dy * sinf(odo_theta_deg / 57.2957795f));
+        if ((dist < RUTA_PASO_M) || (avance_linea >= largo) || (ruta_forzar_llegada != 0U) ||
+            ((dist < RUTA_PASO_ATRAS_M) && (atras < 0.0f)))
         {
             ruta_ax = (float)ruta_x_cm[ruta_idx] / 100.0f;
             ruta_ay = (float)ruta_y_cm[ruta_idx] / 100.0f;
             ruta_idx++;
             ruta_linea_deg = 0.0f;
+            ruta_giro_acum = 0.0f;
+            ruta_forzar_llegada = 0U;
             ruta_dist_prev = 1000.0f;
             ruta_alejando = 0U;
             ruta_chk_dist = 1000.0f;
@@ -2243,6 +2255,8 @@ static void RutaPaso(void)
             }
         }
         if (cruzo != 0U) ruta_alejando = 3U;
+        if ((ruta_forzar_llegada != 0U) && (es_meta == 0U)) ruta_alejando = 3U;
+        ruta_forzar_llegada = 0U;
     }
     if ((dist < ((es_meta != 0U) ? RUTA_LLEGADA_META_M : RUTA_LLEGADA_FINAL_M)) || (ruta_alejando >= 3U))
     {
@@ -2251,6 +2265,7 @@ static void RutaPaso(void)
         ruta_ay = (float)ruta_y_cm[ruta_idx] / 100.0f;
         ruta_idx++;
         ruta_linea_deg = 0.0f;
+        ruta_giro_acum = 0.0f;
         ruta_evasiones = 0U;           /* en cada parada se vale volver a rodear */
         ruta_borde_maniobras = 0U;
         ruta_rodeo_avisado = 0U;
@@ -2329,6 +2344,13 @@ static void RutaPaso(void)
                 }
                 obj_dx = px - odo_x_m;
                 obj_dy = py - odo_y_m;
+                if (sqrtf((obj_dx * obj_dx) + (obj_dy * obj_dy)) < 0.25f)
+                {
+                    /* La ruta se doblo hacia atras (p. ej. un rodeo junto a un punto):
+                     * apuntar al final del tramo siguiente en vez de a los pies. */
+                    obj_dx = ((float)ruta_x_cm[k] / 100.0f) - odo_x_m;
+                    obj_dy = ((float)ruta_y_cm[k] / 100.0f) - odo_y_m;
+                }
             }
         }
         /* + = el objetivo esta a la izquierda. */
@@ -2444,6 +2466,16 @@ static void RutaPaso(void)
         else if ((ruta_evadir != 0U) && (ruta_pausa_obstaculo != 0U) &&
                  ((ahora - ruta_pausa_desde) >= RUTA_EVADIR_ESPERA_MS))
         {
+            if ((es_meta == 0U) && (dist < RUTA_OBST_LLEGADA_M))
+            {
+                /* El obstaculo esta encima del waypoint: rodearlo pondria los puntos
+                 * del rodeo mas alla de el y la ruta se doblaria hacia atras. */
+                ruta_pausa_obstaculo = 0U;
+                ruta_obst_desde = 0U;
+                ruta_forzar_llegada = 1U;
+                EnviarMensajeDebug("RUTA: obstaculo junto al punto, lo doy por alcanzado\r\n");
+                return;
+            }
             if (RutaIniciarRodeo() != 0U)
             {
                 ruta_pausa_obstaculo = 0U;
@@ -2469,6 +2501,29 @@ static void RutaPaso(void)
         StopMotors();
         ruta_activa = 0U;
         EnviarMensajeDebug("RUTA: detenida, no avanza hacia el punto (atorado?)\r\n");
+        return;
+    }
+
+    /* Tope de giro: si en este tramo ya giro en su lugar mas de RUTA_GIRO_SIN_FIN_DEG
+     * sin alinearse, el objetivo esta mal (encima del carro): saltar el punto. */
+    if (ruta_girando != 0U)
+    {
+        ruta_giro_acum += fabsf(EnvolverDeg(odo_theta_deg - ruta_giro_th_prev));
+    }
+    ruta_giro_th_prev = odo_theta_deg;
+    if (ruta_giro_acum > RUTA_GIRO_SIN_FIN_DEG)
+    {
+        ruta_giro_acum = 0.0f;
+        StopMotors();
+        ruta_girando = 0U;
+        if (es_meta != 0U)
+        {
+            ruta_activa = 0U;
+            EnviarMensajeDebug("RUTA: detenida, giraba sin fin junto a la meta\r\n");
+            return;
+        }
+        ruta_forzar_llegada = 1U;
+        EnviarMensajeDebug("RUTA: giraba sin fin, doy el punto por alcanzado\r\n");
         return;
     }
 
@@ -4369,6 +4424,8 @@ int main(void)
                 ruta_retro_parar = 0U;
                 ruta_man = 0U;
                 ruta_linea_deg = 0.0f;
+                ruta_giro_acum = 0.0f;
+                ruta_forzar_llegada = 0U;
                 ruta_borde_maniobras = 0U;
                 Piso_Reaprender();         /* el carro esta en la X, sobre la banqueta */
                 ruta_integral = 0.0f;
