@@ -94,6 +94,7 @@ uint32_t us_inicio_ms = 0U;
 #define PISO_AVANCE_M                 0.50f   /* ...avanzar esto en recta con ese rumbo y regresar a la ruta */
 #define PISO_AVANCE_PWM               45      /* % al avanzar (a menos de ~40 % los desniveles de 3 mm lo frenan) */
 #define PISO_AVANCE_MAX_MS            4000U
+#define PISO_GIRO_ATORADO_MS          1000U   /* giro de la maniobra sin avanzar 2 grados en esto: atorado */
 #define PISO_RETRO_GIRO_MAX_DEG       10.0f   /* al retroceder: si el rumbo cambia mas, las ruedas de la
                                                * orilla no agarran: dejar de retroceder */
 #define PISO_BASE_DIF_MAX             4.0f    /* los dos sensores van a la misma altura (+-2 cm) */
@@ -381,6 +382,8 @@ float ruta_man_obj = 0.0f;              /* rumbo objetivo del giro (izq +) */
 float ruta_man_x0 = 0.0f;
 float ruta_man_y0 = 0.0f;
 uint32_t ruta_man_desde = 0U;
+float ruta_man_err_ref = 999.0f;        /* mejor error del giro (para ver si se atoro) */
+uint32_t ruta_man_err_ms = 0U;
 uint8_t ruta_borde_maniobras = 0U;      /* retrocesos antes de la siguiente parada */
 uint32_t ruta_asentar_hasta = 0U;     /* fin de la pausa despues de pivotar */
 uint32_t ruta_tramo_ms = 0U;           /* inicio del tramo (para el arranque suave) */
@@ -2002,6 +2005,8 @@ static void RutaManiobraIniciar(uint32_t ahora)
     ruta_man = 1U;
     ruta_man_obj = odo_theta_deg + ((PISO_BRAZO_IZQUIERDA != 0U) ? -PISO_GIRO_DEG : PISO_GIRO_DEG);
     ruta_man_desde = ahora;
+    ruta_man_err_ref = 999.0f;
+    ruta_man_err_ms = ahora;
     ruta_integral = 0.0f;
     ruta_quieto = 0U;
     ruta_girando = 0U;
@@ -2041,6 +2046,19 @@ static void RutaManiobraPaso(uint32_t ahora, float dt)
         {
             ruta_man = 0U;              /* la rueda llego a la orilla: la emergencia decide */
             return;
+        }
+        /* Giro atorado (las ruedas giran pero el carro no rota: el brazo o una rueda
+         * topa con la orilla): seguir con el avance con el angulo que ya lleva. */
+        if (fabsf(err) < (ruta_man_err_ref - 2.0f))
+        {
+            ruta_man_err_ref = fabsf(err);
+            ruta_man_err_ms = ahora;
+        }
+        else if ((ahora - ruta_man_err_ms) > PISO_GIRO_ATORADO_MS)
+        {
+            ruta_man_obj = odo_theta_deg;
+            err = 0.0f;
+            EnviarMensajeDebug("RUTA: el giro se atoro, avanzo con el angulo que llevo\r\n");
         }
         if (fabsf(err) < RUTA_GIRO_SALIR_DEG)
         {
