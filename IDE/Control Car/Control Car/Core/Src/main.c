@@ -287,8 +287,8 @@ float us_ultima_cm = -1.0f;            /* ultima lectura del ultrasonico (-1 = s
 #define RUTA_KP_LINEA          8.0f    /* avanzando: % de diferencia entre ruedas por grado */
 #define RUTA_KD_LINEA          0.15f   /* ...y por grado/s (amortigua) */
 #define RUTA_CORR_MAX_LINEA    35.0f   /* correccion maxima entre ruedas (%) */
-#define RUTA_OBSTACULO_CM      35.0f   /* se frena si hay algo a esta distancia o menos */
-#define RUTA_OBST_CONFIRMA_MS  150U    /* ...y se sigue viendo este tiempo (>= 2 lecturas) */
+#define RUTA_OBSTACULO_CM      30.0f   /* se frena si hay algo a esta distancia o menos (35 veia el suelo de baldosas) */
+#define RUTA_OBST_CONFIRMA_MS  300U    /* ...y se sigue viendo este tiempo (~3 lecturas: los ecos del suelo duran 1-2) */
 #define RUTA_EVADIR_ESPERA_MS  2000U   /* frenado: si sigue ahi tras esto, rodearlo */
 #define RUTA_EVADIR_ADELANTE_M 0.35f   /* rodeo: primer punto 0.35 m adelante... */
 #define RUTA_EVADIR_LADO_M     0.60f   /* ...y 0.60 m al lado (unos 60 grados, 0.7 m) */
