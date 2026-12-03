@@ -86,6 +86,11 @@ uint32_t us_inicio_ms = 0U;
 #define PISO_RETRO_MAX_MS             2500U   /* limite de la reversa (si no avanza) */
 #define PISO_MANIOBRAS_MAX            5U      /* por parada; despues se detiene la ruta (lejos del borde) */
 #define PISO_GIRO_DEG                 45.0f   /* borde: frenar y girar esto lejos de la orilla... */
+#define PISO_LINEA_PASO_DEG           2.5f    /* ...y girar la linea del tramo esto mas lejos de la orilla
+                                               * cada vez (no vuelve a converger con la banqueta) */
+#define PISO_LINEA_MAX_DEG            15.0f
+#define PISO_LINEA_FIN_M              1.0f    /* a esto del waypoint deja la linea girada y va directo
+                                               * (salvo waypoint por cruce) */
 #define PISO_AVANCE_M                 0.50f   /* ...avanzar esto en recta con ese rumbo y regresar a la ruta */
 #define PISO_AVANCE_PWM               45      /* % al avanzar (a menos de ~40 % los desniveles de 3 mm lo frenan) */
 #define PISO_AVANCE_MAX_MS            4000U
@@ -363,6 +368,7 @@ float ruta_retro_y0 = 0.0f;
 float ruta_retro_th0 = 0.0f;
 uint8_t ruta_retro_parar = 0U;          /* al terminar de retroceder: detener la ruta */
 uint8_t ruta_man = 0U;                  /* maniobra del borde: 0 no, 1 girando, 2 avanzando */
+float ruta_linea_deg = 0.0f;            /* giro de la linea del tramo lejos del borde (se acumula) */
 float ruta_man_obj = 0.0f;              /* rumbo objetivo del giro (izq +) */
 float ruta_man_x0 = 0.0f;
 float ruta_man_y0 = 0.0f;
@@ -1978,7 +1984,13 @@ static uint8_t RutaIniciarRodeo(void)
  * directa (sin puntos en la ruta), asi no depende de "alcanzar" un punto. */
 static void RutaManiobraIniciar(uint32_t ahora)
 {
+    char m[70];
     StopMotors();
+    ruta_linea_deg += PISO_LINEA_PASO_DEG;
+    if (ruta_linea_deg > PISO_LINEA_MAX_DEG) ruta_linea_deg = PISO_LINEA_MAX_DEG;
+    snprintf(m, sizeof(m), "RUTA: linea del tramo girada %d.%d grados lejos del borde\r\n",
+             (int)ruta_linea_deg, (int)(ruta_linea_deg * 10.0f) % 10);
+    EnviarMensajeDebug(m);
     ruta_man = 1U;
     ruta_man_obj = odo_theta_deg + ((PISO_BRAZO_IZQUIERDA != 0U) ? -PISO_GIRO_DEG : PISO_GIRO_DEG);
     ruta_man_desde = ahora;
@@ -2182,6 +2194,7 @@ static void RutaPaso(void)
             ruta_ax = (float)ruta_x_cm[ruta_idx] / 100.0f;
             ruta_ay = (float)ruta_y_cm[ruta_idx] / 100.0f;
             ruta_idx++;
+            ruta_linea_deg = 0.0f;
             ruta_dist_prev = 1000.0f;
             ruta_alejando = 0U;
             ruta_chk_dist = 1000.0f;
@@ -2237,6 +2250,7 @@ static void RutaPaso(void)
         ruta_ax = (float)ruta_x_cm[ruta_idx] / 100.0f;
         ruta_ay = (float)ruta_y_cm[ruta_idx] / 100.0f;
         ruta_idx++;
+        ruta_linea_deg = 0.0f;
         ruta_evasiones = 0U;           /* en cada parada se vale volver a rodear */
         ruta_borde_maniobras = 0U;
         ruta_rodeo_avisado = 0U;
@@ -2319,6 +2333,26 @@ static void RutaPaso(void)
         }
         /* + = el objetivo esta a la izquierda. */
         err_izq = EnvolverDeg((atan2f(obj_dy, obj_dx) * 57.2957795f) - odo_theta_deg);
+
+        /* Linea girada lejos del borde (tras tocar la banqueta en este tramo): seguir
+         * la recta que sale del inicio del tramo girada ruta_linea_deg. A
+         * PISO_LINEA_FIN_M de la perpendicular del waypoint se deja y va directo,
+         * salvo que el waypoint sea "por cruce" (vale al cruzar, sin regresar). */
+        if ((ruta_linea_deg > 0.01f) && (largo > 0.05f))
+        {
+            float avance_real = (((odo_x_m - ruta_ax) * lx) + ((odo_y_m - ruta_ay) * ly)) / largo;
+            if (((largo - avance_real) > PISO_LINEA_FIN_M) || (ruta_cruce[ruta_idx] != 0U))
+            {
+                float a = ((PISO_BRAZO_IZQUIERDA != 0U) ? -ruta_linea_deg : ruta_linea_deg) / 57.2957795f;
+                float ux = ((lx * cosf(a)) - (ly * sinf(a))) / largo;
+                float uy = ((lx * sinf(a)) + (ly * cosf(a))) / largo;
+                float s_g = (((odo_x_m - ruta_ax) * ux) + ((odo_y_m - ruta_ay) * uy)) + RUTA_ADELANTE_M;
+                if (s_g < RUTA_ADELANTE_M) s_g = RUTA_ADELANTE_M;
+                obj_dx = (ruta_ax + (ux * s_g)) - odo_x_m;
+                obj_dy = (ruta_ay + (uy * s_g)) - odo_y_m;
+                err_izq = EnvolverDeg((atan2f(obj_dy, obj_dx) * 57.2957795f) - odo_theta_deg);
+            }
+        }
     }
 
     /* Borde de la banqueta (brazo con 2 sensores de piso):
@@ -4334,6 +4368,7 @@ int main(void)
                 ruta_retro = 0U;
                 ruta_retro_parar = 0U;
                 ruta_man = 0U;
+                ruta_linea_deg = 0.0f;
                 ruta_borde_maniobras = 0U;
                 Piso_Reaprender();         /* el carro esta en la X, sobre la banqueta */
                 ruta_integral = 0.0f;
