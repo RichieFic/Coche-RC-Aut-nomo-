@@ -142,6 +142,8 @@ class Dashboard:
         self.seguir = tk.BooleanVar(master=self.root, value=True)
         self.modo_ang = tk.StringVar(master=self.root, value="PID")
         self.vel_ruta = tk.StringVar(master=self.root, value="80")   # % en recta
+        # Waypoints (numeros del mapa) que valen al cruzarlos aunque pase a un lado
+        self.cruce_txt = tk.StringVar(master=self.root, value=getattr(self, "cruce_guardado", ""))
         self.curvas = tk.BooleanVar(master=self.root, value=True)    # esquinas en curva
         self.ruta_enviada = []                 # [(x, y, paso)] lo que se mando al carro
         self.ruta_origen = None                # "odo" o "gps": que pestana mando la ruta
@@ -266,6 +268,8 @@ class Dashboard:
                         style="Panel.TCheckbutton").pack(side="left", padx=(8, 0))
         ttk.Label(botones2, text="Vel (%)").pack(side="left", padx=(6, 2))
         ttk.Entry(botones2, width=4, textvariable=self.vel_ruta).pack(side="left")
+        ttk.Label(botones2, text="Por cruce").pack(side="left", padx=(8, 2))
+        ttk.Entry(botones2, width=6, textvariable=self.cruce_txt).pack(side="left")
         ttk.Button(botones2, text="−", width=3, command=lambda: self.zoom_mapa(0.8)).pack(side="right")
         ttk.Button(botones2, text="+", width=3, command=lambda: self.zoom_mapa(1.25)).pack(side="right", padx=(3, 0))
         ttk.Checkbutton(botones2, text="Seguir al carro", variable=self.seguir,
@@ -638,6 +642,11 @@ class Dashboard:
         self.envio_cancelar = cancelar
         self.ruta_esperada = len(enviados)
         vel = self.velocidad_ruta()            # leer Tk aqui, no desde el hilo de envio
+        # Paradas "por cruce" (solo la ruta de odometria, que es la que tiene los numeros)
+        cruce = set()
+        if origen == "odo":
+            self.guardar_puntos()
+            cruce = {idx[k - 1] for k in self.cruce_lista() if k - 1 < len(idx)}
         for (x, y, _) in enviados:
             if abs(x) >= 999.99 or abs(y) >= 999.99:
                 self.mensajes.append("ERROR RUTA: un punto esta a mas de 999 m del origen; no se mando")
@@ -657,8 +666,9 @@ class Dashboard:
                     linea(f"#WE{espera_ms}", 0.05)
                 linea(f"#WV{vel}", 0.05)
                 linea("#WC", 0.05)
-                for (x, y, paso) in enviados:
-                    linea(f"#W{int(round(x * 100))},{int(round(y * 100))}" + (",1" if paso else ""), 0.04)
+                for i, (x, y, paso) in enumerate(enviados):
+                    marca = ",1" if paso else (",2" if i in cruce else "")
+                    linea(f"#W{int(round(x * 100))},{int(round(y * 100))}" + marca, 0.04)
                 time.sleep(0.05)
                 linea("#WG", 0.0)
             except InterruptedError:
@@ -746,9 +756,20 @@ class Dashboard:
     def archivo_puntos(self):
         return os.path.join(os.path.dirname(os.path.abspath(__file__)), "mapas", "ruta_odometria.json")
 
+    def cruce_lista(self):
+        """Waypoints (1 = el primero) que valen al cruzar su perpendicular."""
+        nums = []
+        for t in self.cruce_txt.get().replace(";", ",").replace(" ", ",").split(","):
+            if t.strip().isdigit():
+                k = int(t)
+                if 1 <= k <= len(self.puntos) and k not in nums:
+                    nums.append(k)
+        return sorted(nums)
+
     def guardar_puntos(self):
         try:
-            self.puntos_mtime, aviso = archivos.guardar(self.archivo_puntos(), {"puntos": self.puntos},
+            self.puntos_mtime, aviso = archivos.guardar(self.archivo_puntos(),
+                                                        {"puntos": self.puntos, "cruce": self.cruce_lista()},
                                                         self.puntos_mtime)
             if aviso:
                 self.mensajes.append(aviso)
@@ -761,6 +782,12 @@ class Dashboard:
             self.puntos = [tuple(p) for p in datos["puntos"]]
         except (TypeError, KeyError, ValueError):
             return
+        try:
+            self.cruce_guardado = ", ".join(str(int(k)) for k in datos.get("cruce", []))
+        except (TypeError, ValueError):
+            self.cruce_guardado = ""
+        if getattr(self, "cruce_txt", None) is not None:
+            self.cruce_txt.set(self.cruce_guardado)
         if len(self.puntos) > 20:
             self.mensajes.append(f"AVISO RUTA: el archivo tiene {len(self.puntos)} puntos (maximo 20 al ejecutar)")
         if self.puntos:

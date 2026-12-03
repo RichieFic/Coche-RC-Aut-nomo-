@@ -341,6 +341,8 @@ uint8_t imu_mag_norte_ok = 0U;
 int32_t ruta_x_cm[RUTA_MAX_PUNTOS];
 int32_t ruta_y_cm[RUTA_MAX_PUNTOS];
 uint8_t ruta_paso[RUTA_MAX_PUNTOS];    /* 1 = punto de paso (curva): no frena ni espera */
+uint8_t ruta_cruce[RUTA_MAX_PUNTOS];   /* 1 = parada que se da por alcanzada al cruzar su
+                                        * perpendicular (aunque pase a un lado): #W x,y,2 */
 uint8_t ruta_n = 0U;
 uint8_t ruta_idx = 0U;
 uint8_t ruta_activa = 0U;
@@ -1865,6 +1867,7 @@ static uint8_t RutaInsertarDesvio(int8_t lado, float adelante, float lado_m, flo
             ruta_x_cm[k] = ruta_x_cm[k + quitados];
             ruta_y_cm[k] = ruta_y_cm[k + quitados];
             ruta_paso[k] = ruta_paso[k + quitados];
+            ruta_cruce[k] = ruta_cruce[k + quitados];
         }
         ruta_n = (uint8_t)(ruta_n - quitados);
         ruta_desvio_fin = 0U;
@@ -1885,13 +1888,16 @@ static uint8_t RutaInsertarDesvio(int8_t lado, float adelante, float lado_m, flo
         ruta_x_cm[k + 1U] = ruta_x_cm[k - 1U];
         ruta_y_cm[k + 1U] = ruta_y_cm[k - 1U];
         ruta_paso[k + 1U] = ruta_paso[k - 1U];
+        ruta_cruce[k + 1U] = ruta_cruce[k - 1U];
     }
     ruta_x_cm[ruta_idx] = (int32_t)lroundf(x1 * 100.0f);
     ruta_y_cm[ruta_idx] = (int32_t)lroundf(y1 * 100.0f);
     ruta_paso[ruta_idx] = 1U;
+    ruta_cruce[ruta_idx] = 0U;
     ruta_x_cm[ruta_idx + 1U] = (int32_t)lroundf(x2 * 100.0f);
     ruta_y_cm[ruta_idx + 1U] = (int32_t)lroundf(y2 * 100.0f);
     ruta_paso[ruta_idx + 1U] = 1U;
+    ruta_cruce[ruta_idx + 1U] = 0U;
     ruta_n = (uint8_t)(ruta_n + 2U);
     ruta_desvio_fin = (uint8_t)(ruta_idx + 2U);
 
@@ -2206,6 +2212,25 @@ static void RutaPaso(void)
 
     /* Todas las paradas a 5 cm (antes 10 en las intermedias): en las curvas, parar
      * 10 cm antes deja al carro fuera del arco y tendria que pivotar. */
+    /* Parada marcada "por cruce" (no la meta): vale en cuanto el carro cruza la
+     * perpendicular que pasa por ella, aunque vaya a un lado (p. ej. junto a la
+     * banqueta despues de alejarse del borde), para no regresar a buscarla. */
+    {
+        uint8_t cruzo = 0U;
+        if ((ruta_cruce[ruta_idx] != 0U) && (es_meta == 0U) && (ruta_paso[ruta_idx] == 0U))
+        {
+            float clx = ((float)ruta_x_cm[ruta_idx] / 100.0f) - ruta_ax;
+            float cly = ((float)ruta_y_cm[ruta_idx] / 100.0f) - ruta_ay;
+            float clargo = sqrtf((clx * clx) + (cly * cly));
+            if ((clargo > 0.05f) &&
+                ((((odo_x_m - ruta_ax) * clx) + ((odo_y_m - ruta_ay) * cly)) / clargo >= clargo))
+            {
+                cruzo = 1U;
+                EnviarMensajeDebug("RUTA: parada dada por alcanzada al cruzarla\r\n");
+            }
+        }
+        if (cruzo != 0U) ruta_alejando = 3U;
+    }
     if ((dist < ((es_meta != 0U) ? RUTA_LLEGADA_META_M : RUTA_LLEGADA_FINAL_M)) || (ruta_alejando >= 3U))
     {
         char m[80];
@@ -2657,7 +2682,8 @@ static void ProcesarLineaAngulo(const volatile char *s, uint8_t len)
     }
     else if (s[0] == 'W')
     {
-        /* Punto de la ruta: W<x_cm>,<y_cm>[,1]   (,1 = punto de paso: no frena ni espera) */
+        /* Punto de la ruta: W<x_cm>,<y_cm>[,1|,2]   (,1 = punto de paso: no frena ni espera;
+         * ,2 = parada que vale al cruzarla, aunque pase a un lado) */
         uint8_t sig = (uint8_t)((ruta_rx_head + 1U) % RUTA_RX_COLA);
         v[2] = 0;
         if (LeerEnteroLinea(s, len, &pos, &v[0]) == 0U) return;
@@ -2673,7 +2699,7 @@ static void ProcesarLineaAngulo(const volatile char *s, uint8_t len)
         if (sig == ruta_rx_tail) return;   /* cola llena */
         ruta_rx_x[ruta_rx_head] = v[0];
         ruta_rx_y[ruta_rx_head] = v[1];
-        ruta_rx_paso[ruta_rx_head] = (v[2] == 1) ? 1U : 0U;
+        ruta_rx_paso[ruta_rx_head] = (v[2] == 1) ? 1U : ((v[2] == 2) ? 2U : 0U);
         ruta_rx_head = sig;
     }
     else if ((s[0] == 'Q') && (len > 2U) && ((s[1] == 'O') || (s[1] == 'E')))
@@ -4265,7 +4291,8 @@ int main(void)
             {
                 ruta_x_cm[ruta_n] = ruta_rx_x[ruta_rx_tail];
                 ruta_y_cm[ruta_n] = ruta_rx_y[ruta_rx_tail];
-                ruta_paso[ruta_n] = ruta_rx_paso[ruta_rx_tail];
+                ruta_paso[ruta_n] = (ruta_rx_paso[ruta_rx_tail] == 1U) ? 1U : 0U;
+                ruta_cruce[ruta_n] = (ruta_rx_paso[ruta_rx_tail] == 2U) ? 1U : 0U;
                 ruta_n++;
             }
             ruta_rx_tail = (uint8_t)((ruta_rx_tail + 1U) % RUTA_RX_COLA);
