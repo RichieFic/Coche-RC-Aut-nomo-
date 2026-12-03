@@ -338,6 +338,9 @@ uint32_t ruta_espera_ms = RUTA_ESPERA_MS_DEF;
 int32_t ruta_avance = RUTA_AVANCE_DEF;
 volatile int32_t ruta_rx_avance = -1;
 float ruta_ax = 0.0f;               /* inicio del tramo actual (m, marco de la odometria) */
+float ruta_sx = 0.0f;               /* inicio ORIGINAL del tramo (punto anterior): las maniobras
+                                     * del borde cambian ruta_ax, este no (para "por cruce") */
+float ruta_sy = 0.0f;
 float ruta_ay = 0.0f;
 uint8_t ruta_esperando = 0U;
 uint32_t ruta_espera_desde = 0U;
@@ -2221,6 +2224,8 @@ static void RutaPaso(void)
         {
             ruta_ax = (float)ruta_x_cm[ruta_idx] / 100.0f;
             ruta_ay = (float)ruta_y_cm[ruta_idx] / 100.0f;
+            ruta_sx = ruta_ax;
+            ruta_sy = ruta_ay;
             ruta_idx++;
             ruta_linea_deg = 0.0f;
             ruta_giro_acum = 0.0f;
@@ -2262,11 +2267,11 @@ static void RutaPaso(void)
         uint8_t cruzo = 0U;
         if ((ruta_cruce[ruta_idx] != 0U) && (es_meta == 0U) && (ruta_paso[ruta_idx] == 0U))
         {
-            float clx = ((float)ruta_x_cm[ruta_idx] / 100.0f) - ruta_ax;
-            float cly = ((float)ruta_y_cm[ruta_idx] / 100.0f) - ruta_ay;
+            float clx = ((float)ruta_x_cm[ruta_idx] / 100.0f) - ruta_sx;
+            float cly = ((float)ruta_y_cm[ruta_idx] / 100.0f) - ruta_sy;
             float clargo = sqrtf((clx * clx) + (cly * cly));
             if ((clargo > 0.05f) &&
-                ((((odo_x_m - ruta_ax) * clx) + ((odo_y_m - ruta_ay) * cly)) / clargo >= clargo))
+                ((((odo_x_m - ruta_sx) * clx) + ((odo_y_m - ruta_sy) * cly)) / clargo >= clargo))
             {
                 cruzo = 1U;
                 EnviarMensajeDebug("RUTA: parada dada por alcanzada al cruzarla\r\n");
@@ -2281,6 +2286,8 @@ static void RutaPaso(void)
         char m[80];
         ruta_ax = (float)ruta_x_cm[ruta_idx] / 100.0f;
         ruta_ay = (float)ruta_y_cm[ruta_idx] / 100.0f;
+        ruta_sx = ruta_ax;
+        ruta_sy = ruta_ay;
         ruta_idx++;
         ruta_linea_deg = 0.0f;
         ruta_giro_acum = 0.0f;
@@ -4427,6 +4434,8 @@ int main(void)
                 ruta_esperando = 0U;
                 ruta_ax = odo_x_m;
                 ruta_ay = odo_y_m;
+                ruta_sx = odo_x_m;
+                ruta_sy = odo_y_m;
                 ruta_dist_prev = 1000.0f;
                 ruta_alejando = 0U;
                 ruta_chk_dist = 1000.0f;
